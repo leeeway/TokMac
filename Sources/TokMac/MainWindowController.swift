@@ -7,6 +7,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         .appendingPathComponent("TokMac", isDirectory: true).appendingPathComponent("watch-later.json"))
     private var watchLaterWindow: WatchLaterWindow?
     private var loadingThumbnails = Set<String>()
+    private var isCompactMode = false
     private(set) var isAlwaysOnTop: Bool = false
 
     private let toolbarID = NSToolbar.Identifier("TokMacMainToolbar")
@@ -89,7 +90,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         case modeItemID:
             item.label = "布局"
             item.toolTip = "切换竖屏/桌面模式 (Cmd+1 / Cmd+2)"
-            let img = NSImage(systemSymbolName: webViewController.isCompactMode ? "macbook" : "iphone", accessibilityDescription: "Layout")
+            let img = NSImage(systemSymbolName: isCompactMode ? "macbook" : "iphone", accessibilityDescription: "Layout")
             item.image = img
             item.action = #selector(toggleLayoutMode)
             item.target = self
@@ -219,33 +220,34 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
                 item.image = NSImage(systemSymbolName: isAlwaysOnTop ? "pin.fill" : "pin", accessibilityDescription: "Pin")
                 item.toolTip = "窗口置顶：\(isAlwaysOnTop ? "已开启" : "已关闭") (Cmd+T)"
             case modeItemID:
-                item.image = NSImage(systemSymbolName: webViewController.isCompactMode ? "macbook" : "iphone", accessibilityDescription: "Layout")
-                item.toolTip = webViewController.isCompactMode ? "切换到桌面模式 (Cmd+2)" : "切换到竖屏模式 (Cmd+1)"
+                item.image = NSImage(systemSymbolName: isCompactMode ? "macbook" : "iphone", accessibilityDescription: "Layout")
+                item.toolTip = isCompactMode ? "切换到桌面模式 (Cmd+2)" : "切换到竖屏模式 (Cmd+1)"
             default: break
             }
         }
     }
 
     @objc func toggleLayoutMode() {
-        if webViewController.isCompactMode {
-            setDesktopMode()
-        } else {
-            setPhoneMode()
-        }
+        setLayoutMode(compact: !isCompactMode)
     }
 
     @objc func setPhoneMode() {
-        guard let window = window else { return }
-        webViewController.isCompactMode = true
-        resize(window, to: NSSize(width: 520, height: 840))
-        updateToolbarState()
+        setLayoutMode(compact: true)
     }
 
     @objc func setDesktopMode() {
-        guard let window = window else { return }
-        webViewController.isCompactMode = false
-        resize(window, to: NSSize(width: 1080, height: 760))
+        setLayoutMode(compact: false)
+    }
+
+    private func setLayoutMode(compact: Bool) {
+        guard let window else { return }
+        isCompactMode = compact
         updateToolbarState()
+        let size = compact ? NSSize(width: 520, height: 840) : NSSize(width: 1080, height: 760)
+        webViewController.resizePreservingVideo { [weak self, weak window] in
+            guard let window else { return }
+            self?.resize(window, to: size)
+        }
     }
 
     static func layoutFrame(from frame: NSRect, size: NSSize, workArea: NSRect) -> NSRect {
@@ -261,7 +263,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
             window.setContentSize(size)
             return
         }
-        window.setFrame(Self.layoutFrame(from: window.frame, size: size, workArea: workArea), display: true, animate: true)
+        window.setFrame(Self.layoutFrame(from: window.frame, size: size, workArea: workArea), display: true)
     }
 
     @objc func reloadPage() {

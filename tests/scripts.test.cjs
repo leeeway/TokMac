@@ -12,6 +12,10 @@ function fixture({ headReady = true, source = 'blob:https://www.tiktok.com/curre
     let now = 0;
     const styles = [];
     const anchors = [];
+    function listen(name, callback) {
+        const earlier = events[name];
+        events[name] = earlier ? event => { earlier(event); callback(event); } : callback;
+    }
     const card = { querySelector(selector) {
         return selector.includes('/video/') && id ? { href: `https://www.tiktok.com/@user/video/${id}` } : null;
     }};
@@ -20,12 +24,12 @@ function fixture({ headReady = true, source = 'blob:https://www.tiktok.com/curre
     const videos = [video];
     const window = {
         location: { protocol: 'https:', hostname: host, origin: `https://${host}`, pathname: '/foryou' },
-        innerWidth: 1000, innerHeight: 800, addEventListener: (name, callback) => events[name] = callback, scrollBy() {},
+        innerWidth: 1000, innerHeight: 800, addEventListener: listen, scrollBy() {},
         getComputedStyle: node => ({ visibility: 'visible', opacity: node.opacity ?? '1' }),
         performance: { now: () => now },
-        setTimeout(callback) {
+        setTimeout(callback, delay) {
             const id = ++nextTimer;
-            timers.set(id, callback);
+            timers.set(id, { callback, due: now + delay });
             return id;
         },
         clearTimeout: id => timers.delete(id),
@@ -39,7 +43,7 @@ function fixture({ headReady = true, source = 'blob:https://www.tiktok.com/curre
         body: { appendChild: anchor => anchors.push(anchor) },
         getElementById: () => null,
         createElement: () => ({ click() { this.clicked = true; }, remove() { this.removed = true; } }),
-        addEventListener: (name, callback) => events[name] = callback,
+        addEventListener: listen,
         querySelectorAll: () => videos,
         querySelector: () => null
     };
@@ -50,9 +54,9 @@ function fixture({ headReady = true, source = 'blob:https://www.tiktok.com/curre
     vm.runInNewContext(script, { window, document, URL, MutationObserver });
     function flushTimers() {
         now += 180;
-        const scheduled = Array.from(timers.values());
-        timers.clear();
-        for (const callback of scheduled) callback();
+        for (const [id, { callback, due }] of Array.from(timers)) {
+            if (due <= now && timers.delete(id)) callback();
+        }
     }
     return { window, document, styles, anchors, events, video, videos, flushTimers };
 }
@@ -572,4 +576,80 @@ test('auto-skip waits for the For You feed, a centered video and text editing to
     f.events.visibilitychange();
     f.flushTimers();
     assert.equal(f.advances(), 1);
+});
+
+test('layout switching returns to the same video and restores playback after a re-render', () => {
+    const f = adFixture();
+    sharedOverlay(f);
+    f.video.currentTime = 32;
+    f.video.paused = false;
+    f.window.tokmacBeginLayoutChange('portrait');
+
+    let scrolls = 0;
+    const visible = f.video.getBoundingClientRect;
+    const hidden = () => ({ top: 850, bottom: 1650, right: 500, left: 0, width: 500, height: 800 });
+    const replacement = {
+        ...f.video, isConnected: true, paused: true, readyState: 1, duration: 100, currentTime: 0,
+        getBoundingClientRect: hidden, getClientRects: () => [{}],
+        play() { this.paused = false; return Promise.resolve(); }
+    };
+    const otherCard = { querySelectorAll: () => [adBadge(otherCard, 'ad-tag')] };
+    const preview = {
+        ...f.video, paused: false,
+        closest: selector => selector === '[data-e2e="feed-video"]' ? otherCard : null
+    };
+    f.videos.splice(0, 1, replacement, preview);
+    f.card.scrollIntoView = ({ behavior }) => {
+        assert.equal(behavior, 'instant');
+        replacement.getBoundingClientRect = visible;
+        preview.getBoundingClientRect = hidden;
+        scrolls++;
+    };
+    f.events.playing();
+    f.flushTimers();
+    assert.equal(f.advances(), 0, 'an ad shown during a resize must not advance the feed');
+    f.window.tokmacFinishLayoutChange('portrait');
+    f.flushTimers();
+    assert.equal(scrolls, 1);
+    assert.equal(replacement.currentTime, 32);
+    assert.equal(replacement.paused, false);
+
+    replacement.currentTime = 36;
+    f.flushTimers();
+    assert.equal(scrolls, 1);
+    assert.equal(replacement.currentTime, 36, 'continuing playback must not be rewound');
+});
+
+test('layout restoration ignores replaced requests and leaves intentional navigation alone', () => {
+    const f = adFixture();
+    sharedOverlay(f);
+    f.video.isConnected = true;
+    f.video.getClientRects = () => [{}];
+    f.video.readyState = 1;
+    f.video.currentTime = 24;
+    f.video.paused = true;
+    f.window.tokmacBeginLayoutChange('portrait');
+    f.window.tokmacBeginLayoutChange('desktop');
+    f.video.currentTime = 0;
+    f.window.tokmacFinishLayoutChange('portrait');
+    f.flushTimers();
+    assert.equal(f.video.currentTime, 0, 'an obsolete resize cannot restore playback');
+    f.window.tokmacFinishLayoutChange('desktop');
+    f.flushTimers();
+    assert.equal(f.video.currentTime, 24);
+
+    f.window.tokmacBeginLayoutChange('another-resize');
+    f.video.currentTime = 1;
+    f.events.pointerdown({ isTrusted: true });
+    f.window.tokmacFinishLayoutChange('another-resize');
+    f.flushTimers();
+    assert.equal(f.video.currentTime, 1);
+
+    f.window.tokmacBeginLayoutChange('navigation');
+    f.window.location.pathname = '/following';
+    f.window.location.href = 'https://www.tiktok.com/following';
+    f.video.currentTime = 0;
+    f.window.tokmacFinishLayoutChange('navigation');
+    f.flushTimers();
+    assert.equal(f.video.currentTime, 0);
 });

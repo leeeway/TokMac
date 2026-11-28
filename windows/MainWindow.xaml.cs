@@ -26,6 +26,7 @@ namespace TokMac
         private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
 
         private bool isCompactMode = false;
+        private Guid layoutChange;
         private bool isFullScreen;
         private WindowState savedWindowState;
         private WindowStyle savedWindowStyle;
@@ -700,21 +701,32 @@ namespace TokMac
             btnPin.Background = Topmost ? System.Windows.Media.Brushes.DarkSlateGray : (System.Windows.Media.Brush)FindResource("BarDark");
         }
 
-        private void BtnLayout_Click(object sender, RoutedEventArgs e)
+        private async void BtnLayout_Click(object sender, RoutedEventArgs e) => await SetLayoutAsync(!isCompactMode);
+
+        private async Task SetLayoutAsync(bool compact)
         {
+            isCompactMode = compact;
+            btnLayout.Content = compact ? "💻 桌面模式" : "📱 竖屏小窗";
+            var token = Guid.NewGuid();
+            layoutChange = token;
+            var core = browser;
+            if (core != null && DownloadFile.IsTrustedPage(webView.Source))
+                await RunLayoutScriptAsync(core, $"window.tokmacBeginLayoutChange?.('{token:D}')");
+            if (closing || layoutChange != token) return;
+
             if (isFullScreen) ToggleFullScreen();
-            isCompactMode = !isCompactMode;
-            if (isCompactMode)
+            Width = compact ? 520 : 1080;
+            Height = compact ? 840 : 760;
+            if (core != null && core == browser)
+                await RunLayoutScriptAsync(core, $"window.tokmacFinishLayoutChange?.('{token:D}')");
+        }
+
+        private static async Task RunLayoutScriptAsync(CoreWebView2 core, string script)
+        {
+            try { await core.ExecuteScriptAsync(script).WaitAsync(TimeSpan.FromMilliseconds(250)); }
+            catch (Exception error) when (error is COMException or InvalidOperationException or TimeoutException)
             {
-                Width = 520;
-                Height = 840;
-                btnLayout.Content = "💻 桌面模式";
-            }
-            else
-            {
-                Width = 1080;
-                Height = 760;
-                btnLayout.Content = "📱 竖屏小窗";
+                Debug.WriteLine(error);
             }
         }
 
@@ -790,12 +802,12 @@ namespace TokMac
                 else if (e.Key == Key.D1 || e.Key == Key.NumPad1)
                 {
                     e.Handled = true;
-                    if (!isCompactMode) BtnLayout_Click(sender, e);
+                    if (!isCompactMode) await SetLayoutAsync(true);
                 }
                 else if (e.Key == Key.D2 || e.Key == Key.NumPad2)
                 {
                     e.Handled = true;
-                    if (isCompactMode) BtnLayout_Click(sender, e);
+                    if (isCompactMode) await SetLayoutAsync(false);
                 }
                 else if (e.Key == Key.R)
                 {

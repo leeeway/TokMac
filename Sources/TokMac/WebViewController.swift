@@ -23,14 +23,9 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
     private var isCommittingDownload = false
     private var lastProcessRecovery: TimeInterval?
     private var pendingWatchLaterDetails: (WKNavigation, SavedVideo, (WatchLaterDetails) -> Void)?
+    private var pendingLayoutChange: UUID?
 
     weak var delegate: WebViewControllerDelegate?
-
-    var isCompactMode: Bool = false {
-        didSet {
-            updateCompactModeState()
-        }
-    }
 
     var isCleanMode: Bool = true {
         didSet {
@@ -155,9 +150,20 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
         }
     }
 
-    func updateCompactModeState() {
-        let js = "document.body && document.body.classList.toggle('tokmac-compact', \(isCompactMode));"
-        webView.evaluateJavaScript(js, completionHandler: nil)
+    func resizePreservingVideo(_ resize: @escaping () -> Void) {
+        pendingLayoutChange = nil
+        guard let webView, DownloadFile.isTrustedPage(webView.url) else { resize(); return }
+        let token = UUID()
+        pendingLayoutChange = token
+        let apply = { [weak self, weak webView] in
+            guard let self, self.pendingLayoutChange == token else { return }
+            self.pendingLayoutChange = nil
+            resize()
+            webView?.evaluateJavaScript("window.tokmacFinishLayoutChange?.('\(token.uuidString)')", completionHandler: nil)
+        }
+        webView.evaluateJavaScript("window.tokmacBeginLayoutChange?.('\(token.uuidString)')") { _, _ in apply() }
+        // Window controls must remain usable even while WebKit is stalled.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: apply)
     }
 
     func updateCleanModeState() {
@@ -465,7 +471,6 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        updateCompactModeState()
         updateCleanModeState()
         updateAutoNextState()
         guard let (pending, video, onDetails) = pendingWatchLaterDetails, pending === navigation else { return }

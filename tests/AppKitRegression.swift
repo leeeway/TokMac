@@ -4,7 +4,7 @@ import TokMacCore
 // The real window controller is exercised with a local empty content view, so these
 // tests don't navigate to TikTok, touch cookies, or require a network connection.
 final class WebViewController: NSViewController {
-    var isCompactMode = false
+    func resizePreservingVideo(_ resize: @escaping () -> Void) { resize() }
     override func loadView() { view = NSView() }
     func loadForYou() {}
     func loadFollowing() {}

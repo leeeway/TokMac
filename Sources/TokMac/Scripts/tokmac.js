@@ -181,6 +181,7 @@ div[class*="DivTopNavDownloadLink"] {
     }
 
     window.tokmacTogglePlay = function() {
+        endLayoutChange();
         const v = getActiveVideo();
         if (!v) return;
         if (v.paused) v.play();
@@ -252,6 +253,74 @@ div[class*="DivTopNavDownloadLink"] {
         return true;
     }
 
+    let layoutChange = null;
+
+    function endLayoutChange() {
+        if (!layoutChange) return;
+        window.clearTimeout(layoutChange.timer);
+        layoutChange = null;
+        feedNavigation.schedule();
+    }
+
+    window.tokmacBeginLayoutChange = function(token) {
+        const url = window.location.href;
+        const previous = layoutChange?.url === url ? layoutChange.anchor : null;
+        const video = previous ? null : getActiveVideo();
+        const anchor = previous || (video && {
+            video, id: feedItem(video)?.id, source: video.currentSrc,
+            time: video.currentTime, paused: video.paused
+        });
+        if (layoutChange) window.clearTimeout(layoutChange.timer);
+        layoutChange = { token, url, forYou: isForYouFeed(), anchor, timer: window.setTimeout(endLayoutChange, 1500) };
+        return true;
+    };
+
+    window.tokmacFinishLayoutChange = function(token) {
+        const change = layoutChange;
+        if (change?.token !== token) return;
+        window.clearTimeout(change.timer);
+        const until = window.performance.now() + 450;
+        function restore() {
+            if (layoutChange !== change) return;
+            if (window.location.href !== change.url && !(change.forYou && isForYouFeed())) {
+                endLayoutChange();
+                return;
+            }
+            const anchor = change.anchor;
+            if (anchor) {
+                const matches = video => anchor.id ? feedItem(video)?.id === anchor.id :
+                    video === anchor.video && video.currentSrc === anchor.source;
+                const video = anchor.video.isConnected && matches(anchor.video) ? anchor.video :
+                    Array.from(document.querySelectorAll('video')).find(matches);
+                if (video && video.getClientRects().length > 0) {
+                    const item = feedItem(video);
+                    const rect = video.getBoundingClientRect();
+                    const midpoint = window.innerHeight / 2;
+                    if (item && (rect.top > midpoint || rect.bottom < midpoint || getActiveVideo() !== video)) {
+                        item.card.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+                    }
+                    if (video.readyState >= 1 && getActiveVideo() === video) {
+                        if (Number.isFinite(anchor.time) && video.currentTime + 0.3 < anchor.time) {
+                            video.currentTime = Number.isFinite(video.duration) ? Math.min(anchor.time, video.duration) : anchor.time;
+                        }
+                        if (anchor.paused && !video.paused) video.pause();
+                        if (anchor.paused === false && video.paused) video.play().catch(() => {});
+                    }
+                }
+            }
+            if (window.performance.now() < until) change.timer = window.setTimeout(restore, 80);
+            else endLayoutChange();
+        }
+        change.timer = window.setTimeout(restore, 32);
+    };
+
+    for (const event of ['pointerdown', 'wheel', 'touchstart', 'keydown']) {
+        document.addEventListener(event, event => {
+            if (event.isTrusted) endLayoutChange();
+        }, { capture: true, passive: true });
+    }
+    window.addEventListener('popstate', endLayoutChange);
+
     function watchForFeedAds() {
         const badgeOwners = new WeakMap();
         let moving = null;
@@ -296,7 +365,7 @@ div[class*="DivTopNavDownloadLink"] {
                 lastGesture = -Infinity;
                 return;
             }
-            if (timer === null && !document.hidden) {
+            if (timer === null && !document.hidden && !layoutChange) {
                 timer = window.setTimeout(skipCurrentAd, 180);
             }
         }
@@ -325,7 +394,7 @@ div[class*="DivTopNavDownloadLink"] {
 
         function skipCurrentAd() {
             timer = null;
-            if (document.hidden || document.fullscreenElement || !isForYouFeed() ||
+            if (layoutChange || document.hidden || document.fullscreenElement || !isForYouFeed() ||
                 document.designMode === 'on' || isTextEntry(document.activeElement)) return;
             const item = feedItem();
             if (!item || item.video.webkitDisplayingFullscreen) return;
@@ -407,10 +476,12 @@ div[class*="DivTopNavDownloadLink"] {
             attributeFilter: ['data-e2e', overlayIDAttribute, 'aria-label', 'hidden', 'aria-hidden', 'src', 'id']
         });
         schedule();
-        return direction => {
+        function navigateManually(direction) {
+            endLayoutChange();
             const video = getActiveVideo();
             if (video && manualNavigation(video)) navigate(direction, video);
-        };
+        }
+        return { navigateManually, schedule };
     }
 
     window.addEventListener('keydown', function(event) {
@@ -508,7 +579,7 @@ div[class*="DivTopNavDownloadLink"] {
         anchor.remove();
     };
 
-    const navigateManually = watchForFeedAds();
-    window.tokmacNextVideo = () => navigateManually(1);
-    window.tokmacPrevVideo = () => navigateManually(-1);
+    const feedNavigation = watchForFeedAds();
+    window.tokmacNextVideo = () => feedNavigation.navigateManually(1);
+    window.tokmacPrevVideo = () => feedNavigation.navigateManually(-1);
 })();
