@@ -220,7 +220,7 @@ test('untrusted pages and subframes receive no native download helpers', () => {
 });
 
 function keyEvent(key, extra = {}) {
-    return { key, target: { closest: () => null }, preventDefault() { this.prevented = true; },
+    return { key, isTrusted: true, target: { closest: () => null }, preventDefault() { this.prevented = true; },
         stopImmediatePropagation() { this.stopped = true; }, ...extra };
 }
 
@@ -338,17 +338,19 @@ function adFixture() {
     let advances = 0;
     f.window.location.href = 'https://www.tiktok.com/foryou';
     f.video.closest = selector => selector.includes('recommend-list-item-container') ? card : null;
-    const nextClick = () => keyEvent('', { target: {
+    const nextClick = (isTrusted = true) => keyEvent('', { isTrusted, target: {
         closest: selector => selector.includes('feed-navigation-next') ? {} : null
     }});
+    function clickNext(isTrusted) {
+        const event = nextClick(isTrusted);
+        f.events.click(event);
+        if (!event.prevented) advances++;
+        return event;
+    }
     f.document.querySelector = selector => selector.includes('feed-navigation-next') ? {
-        click() {
-            const event = nextClick();
-            f.events.click(event);
-            if (!event.prevented) advances++;
-        }
+        click: () => clickNext(false)
     } : null;
-    return { ...f, card, nextClick, advances: () => advances };
+    return { ...f, card, nextClick, clickNext, advances: () => advances };
 }
 
 function adBadge(scope, marker, textContent = '', label = null) {
@@ -464,7 +466,7 @@ test('manual navigation holds auto-skip until playback moves to another item', (
         const f = adFixture();
         const { player } = sharedOverlay(f);
         f.card.badges = [adBadge(f.card, 'ad-tag')];
-        if (viaPageButton) f.document.querySelector('feed-navigation-next').click();
+        if (viaPageButton) f.clickNext(true);
         else f.window.tokmacNextVideo();
         f.flushTimers();
         f.events.playing();
@@ -490,6 +492,35 @@ test('a pending auto-skip absorbs a late manual click on the same item', () => {
     for (let i = 0; i < 5; i++) f.flushTimers();
     f.window.tokmacNextVideo();
     assert.equal(f.advances(), 2, 'manual retry remains available if the page stalled');
+});
+
+test('page-driven auto-scroll can advance even while TokMac is skipping an ad', () => {
+    const f = adFixture();
+    const { player } = sharedOverlay(f);
+    f.card.badges = [adBadge(f.card, 'ad-tag')];
+    f.flushTimers();
+    assert.equal(f.advances(), 1);
+
+    const pageClick = f.clickNext(false);
+    assert.equal(pageClick.prevented, undefined);
+    assert.equal(pageClick.stopped, undefined);
+    assert.equal(f.advances(), 2);
+    assert.equal(f.clickNext(true).prevented, true, 'physical inputs still avoid double advances');
+
+    player.id = 'xgwrapper-0-456';
+    f.card.badges = [adBadge(f.card, 'ad-tag')];
+    f.events.scroll();
+    f.flushTimers();
+    assert.equal(f.advances(), 3, 'ad detection resumes on the next item');
+});
+
+test('playback shortcuts leave page-generated keyboard navigation to the page', () => {
+    const f = adFixture();
+    const pageKey = keyEvent('ArrowDown', { isTrusted: false });
+    f.events.keydown(pageKey);
+    assert.equal(pageKey.prevented, undefined);
+    assert.equal(pageKey.stopped, undefined);
+    assert.equal(f.advances(), 0);
 });
 
 test('scroll input on the active ad does not schedule a second advance', () => {
@@ -662,6 +693,31 @@ test('layout restoration ignores replaced requests and leaves intentional naviga
     f.window.tokmacFinishLayoutChange('navigation');
     f.flushTimers();
     assert.equal(f.video.currentTime, 0);
+});
+
+test('layout restoration releases a finished video so the page can auto-scroll', () => {
+    for (const endedBeforeResize of [false, true]) {
+        const f = adFixture();
+        sharedOverlay(f);
+        Object.assign(f.video, { isConnected: true, duration: 40, currentTime: 39, readyState: 1, paused: false });
+        f.video.ended = endedBeforeResize;
+        f.window.tokmacBeginLayoutChange('portrait');
+        f.window.tokmacFinishLayoutChange('portrait');
+
+        if (!endedBeforeResize) {
+            f.events.ended?.({ target: { ended: true } });
+            assert.equal(f.window.tokmacGetVideoDownloadInfo('before-end').waiting, true,
+                'an unrelated preloaded video ending does not cancel the layout');
+            f.video.ended = true;
+            f.events.ended?.({ target: f.video });
+        }
+
+        f.video.paused = true;
+        f.video.play = () => assert.fail('a finished video must not be restarted');
+        f.card.scrollIntoView = () => assert.fail('layout restoration must not scroll back to the finished video');
+        f.video.getBoundingClientRect = () => ({ top: 500, bottom: 1300, left: 0, right: 500, width: 500, height: 800 });
+        f.flushTimers();
+    }
 });
 
 test('download confirmation gets a fresh Blob for the original video and rejects a reused player', () => {

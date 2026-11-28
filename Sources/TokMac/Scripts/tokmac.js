@@ -290,7 +290,7 @@ div[class*="DivTopNavDownloadLink"] {
         const previous = layoutChange?.url === url ? layoutChange.anchor : null;
         const video = previous ? null : getActiveVideo();
         // Let an advance already issued by the ad watcher move the feed forward.
-        const anchor = previous || (feedNavigation.isLeavingAd(video) ? null : playbackAnchor(video));
+        const anchor = previous || (video?.ended || feedNavigation.isLeavingAd(video) ? null : playbackAnchor(video));
         if (layoutChange) window.clearTimeout(layoutChange.timer);
         layoutChange = { token, url, forYou: isForYouFeed(), anchor, timer: window.setTimeout(endLayoutChange, 1500) };
         return true;
@@ -310,6 +310,10 @@ div[class*="DivTopNavDownloadLink"] {
             const anchor = change.anchor;
             if (anchor) {
                 const video = findAnchoredVideo(anchor);
+                if (video?.ended) {
+                    endLayoutChange();
+                    return;
+                }
                 if (video && video.getClientRects().length > 0) {
                     const item = feedItem(video);
                     const rect = video.getBoundingClientRect();
@@ -332,6 +336,10 @@ div[class*="DivTopNavDownloadLink"] {
         change.timer = window.setTimeout(restore, 32);
     };
 
+    document.addEventListener('ended', event => {
+        // Give the page's own end-of-video navigation precedence over layout restoration.
+        if (event.target?.ended && event.target === findAnchoredVideo(layoutChange?.anchor)) endLayoutChange();
+    }, true);
     window.addEventListener('popstate', endLayoutChange);
 
     function watchForFeedAds() {
@@ -389,10 +397,12 @@ div[class*="DivTopNavDownloadLink"] {
             schedule();
         }
 
-        function manualNavigation(video) {
+        function prepareNavigation(video, isUserInput = true) {
             const item = isForYouFeed() && feedItem(video);
             if (!item) return true;
-            if (moving?.key === item.key && moving.automatic && window.performance.now() < moving.until) return false;
+            if (moving?.key === item.key && moving.automatic && window.performance.now() < moving.until) {
+                return !isUserInput;
+            }
             hasCurrentAd(item);
             moving = { key: item.key, automatic: false };
             postpone();
@@ -440,7 +450,7 @@ div[class*="DivTopNavDownloadLink"] {
             if (!isForYouFeed() || !event.target?.closest?.(feedCardSelector)) return;
             const now = window.performance.now();
             // A wheel or touch gesture can keep firing after the new item begins rendering.
-            if (now - lastGesture >= 180) suppressGesture = !manualNavigation();
+            if (now - lastGesture >= 180) suppressGesture = !prepareNavigation();
             lastGesture = now;
             if (suppressGesture && event.cancelable) {
                 event.preventDefault();
@@ -455,7 +465,7 @@ div[class*="DivTopNavDownloadLink"] {
         }
         document.addEventListener('click', event => {
             if (issuingNavigation || !event.target?.closest?.(feedNavigationControls)) return;
-            if (manualNavigation()) { endLayoutChange(); return; }
+            if (prepareNavigation(undefined, event.isTrusted)) { endLayoutChange(); return; }
             event.preventDefault();
             event.stopImmediatePropagation();
         }, true);
@@ -493,7 +503,7 @@ div[class*="DivTopNavDownloadLink"] {
         schedule();
         function navigateManually(direction) {
             const video = getActiveVideo();
-            if (video && manualNavigation(video)) {
+            if (video && prepareNavigation(video)) {
                 endLayoutChange();
                 navigate(direction, video);
             }
@@ -505,7 +515,7 @@ div[class*="DivTopNavDownloadLink"] {
     }
 
     window.addEventListener('keydown', function(event) {
-        if (event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
+        if (!event.isTrusted || event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
             event.metaKey || event.ctrlKey || event.altKey || event.shiftKey ||
             document.designMode === 'on' || isEditing(event.target) || isEditing(document.activeElement)) return;
         const action = {
