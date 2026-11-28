@@ -23,11 +23,26 @@ class FakeRelease:
         self.fail_when_updating_body = False
         self.tag_checks = 0
         self.moved_tag_at = None
+        self.expected_commit = self.tag_sha = 'new-sha'
+        self.tag_moves = []
+        self.fail_when_moving_tag = False
 
-    def verify_tag(self):
+    def verify_tag(self, expected_ref=None):
         self.tag_checks += 1
-        if self.tag_checks == self.moved_tag_at:
+        if self.tag_checks == self.moved_tag_at or self.tag_sha != (expected_ref or self.expected_commit):
             raise RuntimeError('tag moved away from expected build')
+
+    def tag_object(self):
+        return {'type': 'commit', 'sha': self.tag_sha}
+
+    def move_tag(self, previous, target):
+        if self.tag_sha != previous:
+            raise RuntimeError('tag lease lost')
+        self.tag_moves.append((previous, target))
+        self.tag_sha = target
+        if self.fail_when_moving_tag:
+            self.fail_when_moving_tag = False
+            raise RuntimeError('tag push response lost')
 
     def assets(self):
         return {record['name']: dict(record) for record in self.current.values()}
@@ -124,6 +139,36 @@ class ReplaceTests(unittest.TestCase):
             module.replace(self.release, self.files, notarized=False)
         self.assertEqual(self.release.assets(), self.original)
         self.assertEqual(self.release.current_body, self.release.body)
+
+    def test_republish_can_move_the_tag_after_verifying_new_assets(self):
+        self.release.tag_sha = 'old-sha'
+        module.replace(self.release, self.files, notarized=False, previous_tag_sha='old-sha')
+        self.assertEqual(self.release.tag_moves, [('old-sha', 'new-sha')])
+        self.assertEqual(set(self.release.assets()), set(self.files))
+
+    def test_bad_upload_does_not_move_the_tag(self):
+        self.release.tag_sha = 'old-sha'
+        self.release.corrupt_upload = True
+        with self.assertRaisesRegex(RuntimeError, 'Asset verification failed'):
+            module.replace(self.release, self.files, notarized=False, previous_tag_sha='old-sha')
+        self.assertEqual(self.release.tag_moves, [])
+        self.assertEqual(self.release.assets(), self.original)
+
+    def test_lost_tag_push_response_restores_the_tag_and_original_attachments(self):
+        self.release.tag_sha = 'old-sha'
+        self.release.fail_when_moving_tag = True
+        with self.assertRaisesRegex(RuntimeError, 'tag push response lost'):
+            module.replace(self.release, self.files, notarized=False, previous_tag_sha='old-sha')
+        self.assertEqual(self.release.tag_moves, [('old-sha', 'new-sha'), ('new-sha', 'old-sha')])
+        self.assertEqual(self.release.assets(), self.original)
+        self.assertEqual(self.release.current_body, self.release.body)
+
+    def test_preflight_rejects_an_unexpected_tag_before_uploading(self):
+        self.release.tag_sha = 'changed-sha'
+        with self.assertRaisesRegex(RuntimeError, 'tag moved'):
+            module.replace(self.release, self.files, notarized=False, previous_tag_sha='old-sha')
+        self.assertEqual(self.release.uploads, 0)
+        self.assertEqual(self.release.tag_sha, 'changed-sha')
 
     def test_remote_annotated_tag_resolves_to_build_commit(self):
         release = object.__new__(module.Release)

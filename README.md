@@ -143,7 +143,9 @@ python3 tests/signing_flow_test.py
 python3 tests/release_validation_test.py
 ```
 
-默认版本读取仓库根目录的 `VERSION`。CI 的普通推送和 PR 仅测试、构建并保存产物；推送 `vX.Y.Z` 标签时，所有产物使用标签版本，并创建对应 Release。已有 Release 的附件不会被自动覆盖；只有完成签名、公证和 Gatekeeper 验证的 macOS 产物允许发布。如需同版本重新发布，可手动运行 `Republish Existing Release` 工作流，指定已通过的构建编号；工作流会核对构建提交与现有标签一致，再替换附件。
+默认版本读取仓库根目录的 `VERSION`。普通推送和 PR 会测试、构建并保存产物。推送 `vX.Y.Z` 标签时，自动发布使用该版本，并要求 macOS 安装包通过正式签名、公证和 Gatekeeper 验证。
+
+同版本重发使用 `Republish Existing Release` 工作流。指定已通过的构建编号。如果需要让标签指向该次 `main` 构建，同时输入现有标签的 SHA（`git ls-remote origin refs/tags/vX.Y.Z` 的第一列）。工作流会验证产物和旧标签，再更新现有 Release 附件和标签。工作流用自己的 GitHub 凭据更新标签，无需重复运行正式发布构建。
 
 ---
 

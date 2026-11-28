@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -27,15 +28,28 @@ class Release:
         if release.get('immutable') or release['tag_name'] != tag:
             raise ValueError('The requested release cannot be replaced')
 
-    def verify_tag(self):
+    def tag_object(self):
+        return self.api(f'repos/{self.repo}/git/ref/tags/{self.tag}')['object']
+
+    def verify_tag(self, expected_ref=None):
         git = f'repos/{self.repo}/git'
-        target = self.api(f'{git}/ref/tags/{self.tag}')['object']
+        target = self.tag_object()
+        if expected_ref is not None:
+            if target['sha'] != expected_ref:
+                raise RuntimeError(f'{self.tag} changed before the verified build could be promoted')
+            return
         for _ in range(8):
             if target['type'] != 'tag':
                 break
             target = self.api(f'{git}/tags/{target["sha"]}')['object']
         if target['type'] != 'commit' or target['sha'] != self.expected_commit:
             raise RuntimeError(f'{self.tag} no longer points to build commit {self.expected_commit}')
+
+    def move_tag(self, previous, target):
+        ref = f'refs/tags/{self.tag}'
+        # The workflow checkout supplies GITHUB_TOKEN so this push does not start another build.
+        subprocess.run(['git', 'push', f'--force-with-lease={ref}:{previous}', 'origin', f'{target}:{ref}'],
+                       check=True, timeout=60)
 
     @staticmethod
     def gh(*args, timeout=60):
@@ -96,8 +110,10 @@ def cleanup(release, names):
             print(f'Could not clean up {name}: {error}', file=sys.stderr)
 
 
-def replace(release, files, notarized):
-    release.verify_tag()
+def replace(release, files, notarized, previous_tag_sha=None):
+    if previous_tag_sha == release.expected_commit:
+        previous_tag_sha = None
+    release.verify_tag(previous_tag_sha)
     suffix = uuid4().hex
     staged = {name: f'tokmac-stage-{suffix}-{name}' for name in files}
     backups = {name: f'tokmac-backup-{suffix}-{name}' for name in files}
@@ -105,6 +121,7 @@ def replace(release, files, notarized):
     original = release.assets()
     touched = []
     notes_attempted = False
+    tag_move_attempted = False
     try:
         # Upload and verify every new file before making any canonical URL unavailable.
         with tempfile.TemporaryDirectory() as directory:
@@ -114,7 +131,7 @@ def replace(release, files, notarized):
                 release.upload(staging_path)
         assets = release.assets()
         verify(assets, staged, expected)
-        release.verify_tag()
+        release.verify_tag(previous_tag_sha)
 
         for name in files:
             # Track the attempt before the PATCH, in case it takes effect but the response is lost.
@@ -130,6 +147,9 @@ def replace(release, files, notarized):
         if notes != release.body:
             notes_attempted = True
             release.update_body(notes)
+        if previous_tag_sha:
+            tag_move_attempted = True
+            release.move_tag(previous_tag_sha, release.expected_commit)
         release.verify_tag()  # Retain backups until the remote tag still matches after the swap.
     except (Exception, KeyboardInterrupt):
         restored = True
@@ -148,6 +168,14 @@ def replace(release, files, notarized):
                 release.update_body(release.body)
             except Exception as error:
                 print(f'Could not restore original release notes: {error}', file=sys.stderr)
+        if restored and tag_move_attempted:
+            try:
+                # The push may have succeeded even if the runner lost the response.
+                if release.tag_object()['sha'] == release.expected_commit:
+                    release.move_tag(release.expected_commit, previous_tag_sha)
+            except Exception as error:
+                restored = False
+                print(f'Could not restore the original tag {previous_tag_sha}: {error}', file=sys.stderr)
         if restored:
             cleanup(release, staged.values())
         raise
@@ -160,12 +188,17 @@ def interrupted(_signum, _frame):
 
 def main():
     directory, tag, commit = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+    previous_tag_sha = (sys.argv[4] or None) if len(sys.argv) > 4 else None
+    if not re.fullmatch(r'v\d+\.\d+\.\d+', tag) or not re.fullmatch(r'[0-9a-f]{40}', commit):
+        raise ValueError('Invalid release tag or build SHA')
+    if previous_tag_sha and not re.fullmatch(r'[0-9a-f]{40}', previous_tag_sha):
+        raise ValueError('Invalid current tag SHA')
     version = tag.removeprefix('v')
     names = (f'TokMac-{version}.dmg', f'TokMac-Setup-{version}.exe', 'TokMac-Windows-Portable.zip')
     status = json.loads((directory / 'macos-release-status.json').read_text())
     signal.signal(signal.SIGTERM, interrupted)
     release = Release(os.environ['GITHUB_REPOSITORY'], tag, commit)
-    replace(release, {name: directory / name for name in names}, status['notarized'])
+    replace(release, {name: directory / name for name in names}, status['notarized'], previous_tag_sha)
     print('Release assets swapped and verified.')
 
 
