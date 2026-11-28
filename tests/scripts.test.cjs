@@ -9,6 +9,7 @@ function fixture({ headReady = true, source = 'blob:https://www.tiktok.com/curre
     const events = {};
     const timers = new Map();
     let nextTimer = 0;
+    let now = 0;
     const styles = [];
     const anchors = [];
     const card = { querySelector(selector) {
@@ -20,7 +21,8 @@ function fixture({ headReady = true, source = 'blob:https://www.tiktok.com/curre
     const window = {
         location: { protocol: 'https:', hostname: host, origin: `https://${host}`, pathname: '/foryou' },
         innerWidth: 1000, innerHeight: 800, addEventListener: (name, callback) => events[name] = callback, scrollBy() {},
-        getComputedStyle: () => ({ visibility: 'visible' }),
+        getComputedStyle: node => ({ visibility: 'visible', opacity: node.opacity ?? '1' }),
+        performance: { now: () => now },
         setTimeout(callback) {
             const id = ++nextTimer;
             timers.set(id, callback);
@@ -42,11 +44,12 @@ function fixture({ headReady = true, source = 'blob:https://www.tiktok.com/curre
         querySelector: () => null
     };
     class MutationObserver {
-        constructor(callback) { events.mutation = callback; }
+        constructor(callback) { events.mutation = (records = [{ type: 'childList' }]) => callback(records); }
         observe() {}
     }
     vm.runInNewContext(script, { window, document, URL, MutationObserver });
     function flushTimers() {
+        now += 180;
         const scheduled = Array.from(timers.values());
         timers.clear();
         for (const callback of scheduled) callback();
@@ -322,26 +325,65 @@ test('fallback scrolls the container that owns the active player', () => {
 
 function adFixture() {
     const f = fixture();
-    const badge = { getClientRects: () => [{}], closest: () => null };
-    const card = { querySelectorAll: () => [] };
+    const card = { querySelectorAll: selector => card.badges.filter(badge => badge.matches(selector)), badges: [] };
     let advances = 0;
     f.window.location.href = 'https://www.tiktok.com/foryou';
     f.video.closest = selector => selector.includes('recommend-list-item-container') ? card : null;
+    const nextClick = () => keyEvent('', { target: {
+        closest: selector => selector.includes('feed-navigation-next') ? {} : null
+    }});
     f.document.querySelector = selector => selector.includes('feed-navigation-next') ? {
-        click() { advances++; }
+        click() {
+            const event = nextClick();
+            f.events.click(event);
+            if (!event.prevented) advances++;
+        }
     } : null;
-    return { ...f, card, badge, advances: () => advances };
+    return { ...f, card, nextClick, advances: () => advances };
+}
+
+function adBadge(scope, marker, textContent = '', label = null) {
+    const badge = {
+        textContent,
+        getAttribute: name => name === 'aria-label' ? label : null,
+        getClientRects: () => [{}],
+        matches: selector => selector.includes(`data-e2e="${marker}"`) ||
+            (!!label && selector.includes(`aria-label="${label.toLowerCase()}"`)),
+        closest: selector => {
+            if (selector.includes('aria-hidden')) return badge.hidden ? badge : null;
+            if (selector.includes('anchoring-chrome-host') || selector.includes('feed-video')) return scope;
+            return badge.caption && selector.includes('video-desc') ? badge : null;
+        }
+    };
+    return badge;
+}
+
+function sharedOverlay(f, initialID = '123') {
+    const player = { id: 'xgwrapper-0-' + initialID };
+    const overlay = {
+        itemID: initialID, badges: [],
+        matches: selector => selector.includes('anchoring-chrome-host'),
+        querySelector: selector => selector === '[data-more-menu-item-id]' ? { getAttribute: () => overlay.itemID } : null,
+        querySelectorAll: selector => overlay.badges.filter(badge => badge.matches(selector))
+    };
+    const findControl = f.document.querySelector;
+    f.document.querySelector = selector => selector.includes('anchoring-chrome-host') ? overlay : findControl(selector);
+    f.video.closest = selector => ({
+        '[data-e2e="feed-video"]': f.card,
+        '[id^="xgwrapper-"]': player
+    })[selector] ?? null;
+    return { player, overlay };
 }
 
 test('only a visible ad marker in the active card causes an automatic advance', () => {
     const f = adFixture();
     f.card.textContent = 'Ad Sponsored 广告';
-    f.card.querySelectorAll = selector => selector.includes('sponsored-tag') ? [f.badge] : [];
+    f.card.badges = [adBadge(f.card, 'sponsored-tag', 'Paid partnership')];
     f.flushTimers();
     assert.equal(f.advances(), 0, 'captions and Creator Paid Partnership labels are not feed ads');
     const offscreen = {
         ...f.video,
-        closest: () => ({ querySelectorAll: () => [f.badge] }),
+        closest: () => ({ querySelectorAll: () => [adBadge(f.card, 'ad-tag')] }),
         getBoundingClientRect: () => ({ top: 810, bottom: 1200, left: 0, right: 500, width: 500, height: 390 })
     };
     f.videos.push(offscreen);
@@ -349,13 +391,13 @@ test('only a visible ad marker in the active card causes an automatic advance', 
     f.flushTimers();
     assert.equal(f.advances(), 0, 'another card is not the active ad');
 
-    let hidden = true;
-    f.badge.closest = () => hidden ? {} : null;
-    f.card.querySelectorAll = selector => selector.includes('data-e2e="ad-tag"') ? [f.badge] : [];
+    const badge = adBadge(f.card, 'ad-tag');
+    badge.hidden = true;
+    f.card.badges = [badge];
     f.events.mutation();
     f.flushTimers();
     assert.equal(f.advances(), 0);
-    hidden = false;
+    badge.hidden = false;
     f.events.mutation();
     f.flushTimers();
     assert.equal(f.advances(), 1);
@@ -368,46 +410,144 @@ test('only a visible ad marker in the active card causes an automatic advance', 
 
 test('a shared overlay must identify the active player before skipping consecutive ads', () => {
     const f = adFixture();
-    const firstID = '123';
-    let overlayID = 'previous';
-    let hasAd = true;
-    const wrapper = { id: 'xgwrapper-0-' + firstID };
-    const overlay = {
-        querySelector: selector => selector === '[data-more-menu-item-id]' ? { getAttribute: () => overlayID } : null,
-        querySelectorAll: selector => hasAd && selector.includes('ttam-ads-cta') ? [f.badge] : []
-    };
-    const findControl = f.document.querySelector;
-    f.document.querySelector = selector => selector.includes('anchoring-chrome-host') ? overlay : findControl(selector);
-    f.video.closest = selector => ({
-        '[data-e2e="feed-video"]': f.card,
-        '[id^="xgwrapper-0-"]': wrapper
-    })[selector] ?? null;
-
-    f.flushTimers();
-    assert.equal(f.advances(), 0, 'a stale overlay badge does not skip this player');
-    overlayID = firstID;
-    f.events.mutation();
+    const { player, overlay } = sharedOverlay(f);
+    overlay.badges = [adBadge(overlay, 'ttam-ads-cta')];
     f.flushTimers();
     assert.equal(f.advances(), 1);
-    wrapper.id = 'xgwrapper-0-456';
+    player.id = 'xgwrapper-0-456';
     f.events.scroll();
     f.flushTimers();
     assert.equal(f.advances(), 1, 'the overlay may still show the ad just skipped');
-    overlayID = '456';
+    overlay.itemID = '456';
+    f.events.mutation();
+    f.flushTimers();
+    assert.equal(f.advances(), 1, 'an updated overlay ID alone cannot transfer the old badge');
+    overlay.badges = [adBadge(overlay, 'sponsored-tag', 'Sponsored')];
     f.events.mutation();
     f.flushTimers();
     assert.equal(f.advances(), 2);
-    wrapper.id = 'xgwrapper-0-789';
-    overlayID = '789';
-    hasAd = false;
+    player.id = 'xgwrapper-0-789';
+    overlay.itemID = '789';
+    overlay.badges = [];
     f.events.mutation();
     f.flushTimers();
     assert.equal(f.advances(), 2, 'stop on the first regular video');
 });
 
+test('overlay changes before the first check distinguish retained badges from newly inserted badges', () => {
+    for (const fresh of [false, true]) {
+        const f = adFixture();
+        const { overlay } = sharedOverlay(f, '456');
+        const badge = adBadge(overlay, 'ad-tag');
+        overlay.badges = [badge];
+        const records = [{
+            attributeName: 'data-more-menu-item-id', oldValue: '123', addedNodes: [], target: { closest: () => overlay }
+        }];
+        if (fresh) records.push({ addedNodes: [{ contains: node => node === badge }] });
+        f.events.mutation(records);
+        f.flushTimers();
+        assert.equal(f.advances(), fresh ? 1 : 0);
+    }
+});
+
+test('manual navigation holds auto-skip until playback moves to another item', () => {
+    for (const viaPageButton of [false, true]) {
+        const f = adFixture();
+        const { player } = sharedOverlay(f);
+        f.card.badges = [adBadge(f.card, 'ad-tag')];
+        if (viaPageButton) f.document.querySelector('feed-navigation-next').click();
+        else f.window.tokmacNextVideo();
+        f.flushTimers();
+        f.events.playing();
+        f.flushTimers();
+        assert.equal(f.advances(), 1, 'the old ad can stay on screen after a manual advance');
+        player.id = 'xgwrapper-0-456';
+        f.card.badges = [adBadge(f.card, 'ad-tag')];
+        f.events.mutation();
+        f.flushTimers();
+        assert.equal(f.advances(), 2);
+    }
+});
+
+test('a pending auto-skip absorbs a late manual click on the same item', () => {
+    const f = adFixture();
+    f.card.badges = [adBadge(f.card, 'ad-tag')];
+    f.flushTimers();
+    const click = f.nextClick();
+    f.events.click(click);
+    assert.equal(click.prevented, true);
+    f.window.tokmacNextVideo();
+    assert.equal(f.advances(), 1);
+    for (let i = 0; i < 5; i++) f.flushTimers();
+    f.window.tokmacNextVideo();
+    assert.equal(f.advances(), 2, 'manual retry remains available if the page stalled');
+});
+
+test('scroll input on the active ad does not schedule a second advance', () => {
+    const f = adFixture();
+    const { player } = sharedOverlay(f);
+    f.card.badges = [adBadge(f.card, 'ad-tag')];
+    const wheel = () => keyEvent('', {
+        cancelable: true,
+        target: { closest: selector => selector.includes('feed-video') ? f.card : null }
+    });
+    const initial = wheel();
+    f.events.wheel(initial);
+    f.flushTimers();
+    assert.equal(initial.prevented, undefined);
+    assert.equal(f.advances(), 0, 'manual scroll keeps the old ad locked until the item moves');
+
+    player.id = 'xgwrapper-0-456';
+    f.card.badges = [adBadge(f.card, 'ad-tag')];
+    f.events.mutation();
+    f.flushTimers();
+    const late = wheel();
+    f.events.wheel(late);
+    assert.equal(late.prevented, true, 'a late gesture on the departing ad is consumed');
+    assert.equal(f.advances(), 1);
+});
+
+test('transparent ad markers only count after the badge and its parent are visible', () => {
+    const f = adFixture();
+    const badge = adBadge(f.card, 'ad-tag');
+    badge.opacity = '0';
+    badge.parentElement = { opacity: '0' };
+    f.card.badges = [badge];
+    f.flushTimers();
+    assert.equal(f.advances(), 0);
+    badge.opacity = '1';
+    f.events.mutation();
+    f.flushTimers();
+    assert.equal(f.advances(), 0);
+    badge.parentElement.opacity = '1';
+    f.events.transitionend({ target: { closest: () => f.card } });
+    f.flushTimers();
+    assert.equal(f.advances(), 1);
+});
+
+test('explicit sponsored badges and matching isAd metadata are recognized', () => {
+    for (const badgeType of ['text', 'accessible', 'metadata', 'ordinary-caption', 'other-video-metadata']) {
+        const f = adFixture();
+        sharedOverlay(f);
+        if (badgeType === 'text') f.card.badges = [adBadge(f.card, 'sponsored-label', '  赞助  ', 'About this ad')];
+        if (badgeType === 'accessible') f.card.badges = [adBadge(f.card, 'other', '', 'Sponsored')];
+        if (badgeType === 'ordinary-caption') {
+            const badge = adBadge(f.card, 'other', '', 'Sponsored');
+            badge.caption = true;
+            f.card.badges = [badge];
+        }
+        if (badgeType.endsWith('metadata')) {
+            const id = badgeType === 'metadata' ? '123' : '456';
+            f.window.__UNIVERSAL_DATA_FOR_REHYDRATION__ = { videoList: [{ id, isAd: true, video: {} }] };
+        }
+        f.flushTimers();
+        assert.equal(f.advances(), ['text', 'accessible', 'metadata'].includes(badgeType) ? 1 : 0, badgeType);
+    }
+});
+
 test('auto-skip waits for the For You feed, a centered video and text editing to finish', () => {
     const f = adFixture();
-    f.card.querySelectorAll = selector => selector.includes('ad-tag') ? [f.badge] : [];
+    f.card.badges = [adBadge(f.card, 'ad-tag')];
     f.window.location.pathname = '/@user/video/123';
     f.flushTimers();
     assert.equal(f.advances(), 0);

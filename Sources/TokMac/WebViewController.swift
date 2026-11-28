@@ -18,6 +18,8 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
     private var destinationURL: URL?
     private var temporaryURL: URL?
     private var progressObservation: NSKeyValueObservation?
+    private var downloadTimeout = DownloadTimeout()
+    private var downloadTimeoutCheck: DispatchWorkItem?
     private var isCommittingDownload = false
     private var lastProcessRecovery: TimeInterval?
     private var pendingWatchLaterDetails: (WKNavigation, SavedVideo, (WatchLaterDetails) -> Void)?
@@ -289,6 +291,9 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
         let id = UUID()
         downloadID = id
         let pageURL = webView.url
+        showDownloadHUD().setIndeterminate(title: "正在获取视频地址...", subtitle: "")
+        downloadHUD?.onCancel = { [weak self] in self?.cancelDownload() }
+        beginDownloadTimeout(.extracting, for: id)
         webView.evaluateJavaScript("window.tokmacGetVideoDownloadInfo && window.tokmacGetVideoDownloadInfo();") { [weak self] result, error in
             guard let self, self.downloadID == id else { return }
             guard self.webView.url == pageURL,
@@ -297,6 +302,9 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
                 self.failDownload("请等待视频加载完成或播放后再尝试下载")
                 return
             }
+            self.stopDownloadTimeout()
+            self.downloadHUD?.onCancel = nil
+            self.downloadHUD?.dismissAnimated()
             let author = (dict["author"] as? String ?? "TikTok")
                 .replacingOccurrences(of: "/", with: "_")
                 .replacingOccurrences(of: ":", with: "_")
@@ -312,6 +320,7 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
                 self.destinationURL = selectedURL
                 self.showDownloadHUD().setIndeterminate(title: "正在连接视频...", subtitle: selectedURL.lastPathComponent)
                 self.downloadHUD?.onCancel = { [weak self] in self?.cancelDownload() }
+                self.beginDownloadTimeout(.connecting, for: id)
                 var request = URLRequest(url: url)
                 request.setValue("https://www.tiktok.com/", forHTTPHeaderField: "Referer")
                 // WebKit streams both HTTP and Blob URLs and shares the page's cookies.
@@ -326,11 +335,12 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
     private func attach(_ download: WKDownload) {
         activeDownload = download
         download.delegate = self
-        progressObservation = download.progress.observe(\.fractionCompleted, options: [.new]) { [weak self, weak download] progress, _ in
+        progressObservation = download.progress.observe(\.completedUnitCount, options: [.new]) { [weak self, weak download] progress, _ in
             let written = progress.completedUnitCount
             let total = progress.totalUnitCount
             DispatchQueue.main.async {
                 guard let self, let download, self.activeDownload === download, !self.isCommittingDownload else { return }
+                self.downloadTimeout.recordBytes(written, at: ProcessInfo.processInfo.systemUptime)
                 if total > 0 {
                     self.downloadHUD?.updateProgress(fraction: Double(written) / Double(total), writtenBytes: written, totalBytes: total)
                 }
@@ -338,7 +348,36 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
         }
     }
 
+    private func beginDownloadTimeout(_ phase: DownloadTimeout.Phase, for id: UUID) {
+        stopDownloadTimeout()
+        downloadTimeout.begin(phase, at: ProcessInfo.processInfo.systemUptime)
+        scheduleDownloadTimeout(for: id)
+    }
+
+    private func scheduleDownloadTimeout(for id: UUID) {
+        guard let deadline = downloadTimeout.deadline else { return }
+        let check = DispatchWorkItem { [weak self] in
+            guard let self, self.downloadID == id, let phase = self.downloadTimeout.phase,
+                  let deadline = self.downloadTimeout.deadline else { return }
+            if ProcessInfo.processInfo.systemUptime < deadline {
+                self.scheduleDownloadTimeout(for: id)
+            } else {
+                self.cancelDownload()
+                self.showDownloadHUD().showError(message: phase.message)
+            }
+        }
+        downloadTimeoutCheck = check
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, deadline - ProcessInfo.processInfo.systemUptime), execute: check)
+    }
+
+    private func stopDownloadTimeout() {
+        downloadTimeoutCheck?.cancel()
+        downloadTimeoutCheck = nil
+        downloadTimeout.stop()
+    }
+
     private func resetDownload() {
+        stopDownloadTimeout()
         progressObservation = nil
         activeDownload = nil
         downloadID = nil
@@ -358,9 +397,14 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
         guard !isCommittingDownload else { return }
         let download = activeDownload
         let temporary = temporaryURL
+        temporaryURL = nil
         resetDownload()
         // Wait for WebKit to close its file before removing a canceled partial download.
-        download?.cancel { _ in
+        if let download {
+            download.cancel { _ in
+                if let temporary { try? FileManager.default.removeItem(at: temporary) }
+            }
+        } else {
             if let temporary { try? FileManager.default.removeItem(at: temporary) }
         }
     }
@@ -469,7 +513,9 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
             download.cancel { _ in }
             return
         }
-        downloadID = UUID()
+        let id = UUID()
+        downloadID = id
+        beginDownloadTimeout(.connecting, for: id)
         attach(download)
     }
 
@@ -481,7 +527,8 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
             failDownload(error.localizedDescription)
             return
         }
-        let id = downloadID
+        guard let id = downloadID else { completionHandler(nil); return }
+        stopDownloadTimeout()
         let begin: (URL?) -> Void = { [weak self] selectedURL in
             guard let self, self.downloadID == id, self.activeDownload === download else {
                 completionHandler(nil)
@@ -498,6 +545,7 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
                 hud.setIndeterminate(title: "正在下载视频...", subtitle: selectedURL.lastPathComponent)
             }
             self.downloadHUD?.onCancel = { [weak self] in self?.cancelDownload() }
+            self.beginDownloadTimeout(.transferring, for: id)
             completionHandler(temporary)
         }
         if let destinationURL { begin(destinationURL) } else {
@@ -509,6 +557,7 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
         guard activeDownload === download, let temporaryURL, let destinationURL else { return }
         let id = downloadID
         isCommittingDownload = true
+        stopDownloadTimeout()
         progressObservation = nil
         downloadHUD?.onCancel = nil
         // File replacement may touch external volumes; keep it off the UI thread.

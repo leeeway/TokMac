@@ -13,6 +13,7 @@ struct DownloadFileTests {
         try tests.testMissingOrEmptyDownloadPreservesOriginal()
         try tests.testFailedReplacementPreservesDestinationAndDownloadedBytes()
         try tests.testFormatCorrectionDoesNotOverwriteUnselectedFiles()
+        tests.testDownloadTimeoutOnlyExtendsForReceivedBytes()
         try tests.testWatchLaterPersistenceAndValidation()
         print("Swift download and watch-later checks passed.")
     }
@@ -22,6 +23,39 @@ struct DownloadFileTests {
     }
 
     private let page = URL(string: "https://www.tiktok.com/foryou")!
+
+    func testDownloadTimeoutOnlyExtendsForReceivedBytes() {
+        var timeout = DownloadTimeout()
+        checkEqual(timeout.deadline, nil)
+        timeout.begin(.extracting, at: 100)
+        checkEqual(timeout.deadline, 115)
+        timeout.recordBytes(100, at: 105)
+        checkEqual(timeout.deadline, 115)
+
+        // The save panel is allowed to wait indefinitely for the user.
+        timeout.stop()
+        checkEqual(timeout.phase, nil)
+        checkEqual(timeout.deadline, nil)
+        timeout.begin(.connecting, at: 200)
+        checkEqual(timeout.deadline, 230)
+
+        timeout.begin(.transferring, at: 215)
+        checkEqual(timeout.deadline, 245)
+        timeout.recordBytes(50, at: 230)
+        checkEqual(timeout.deadline, 260)
+        timeout.recordBytes(50, at: 235)
+        timeout.recordBytes(10, at: 240)
+        checkEqual(timeout.deadline, 260)
+        timeout.recordBytes(60, at: 259)
+        checkEqual(timeout.deadline, 289)
+
+        timeout.stop()
+        timeout.recordBytes(70, at: 300)
+        checkEqual(timeout.deadline, nil)
+        timeout.begin(.transferring, at: 315)
+        timeout.recordBytes(1, at: 330)
+        checkEqual(timeout.deadline, 360)
+    }
 
     func testRejectsUntrustedPagesAndForeignBlobs() {
         for value in ["https://tiktok.com.evil.example", "http://www.tiktok.com", "file:///tmp/tiktok.com"] {

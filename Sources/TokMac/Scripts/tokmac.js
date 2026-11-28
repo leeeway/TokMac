@@ -149,15 +149,15 @@ div[class*="DivTopNavDownloadLink"] {
         } catch (_) { return null; }
     }
 
-    function navigateVideo(direction, video = getActiveVideo()) {
-        if (!video) return;
-        const forward = direction > 0;
-        const feedControl = forward
-            ? '[data-e2e="feed-arrow-down"], [data-e2e="feed-navigation-next"]'
-            : '[data-e2e="feed-arrow-up"], [data-e2e="feed-navigation-prev"]';
-        const videoLabel = forward
-            ? 'button[aria-label="Next video" i], button[aria-label="下一个视频"]'
-            : 'button[aria-label="Previous video" i], button[aria-label="上一个视频"]';
+    const nextFeedControl = '[data-e2e="feed-arrow-down"], [data-e2e="feed-navigation-next"]';
+    const previousFeedControl = '[data-e2e="feed-arrow-up"], [data-e2e="feed-navigation-prev"]';
+    const nextVideoLabel = 'button[aria-label="Next video" i], button[aria-label="下一个视频"]';
+    const previousVideoLabel = 'button[aria-label="Previous video" i], button[aria-label="上一个视频"]';
+    const feedNavigationControls = [nextFeedControl, previousFeedControl, nextVideoLabel, previousVideoLabel].join(', ');
+
+    function navigateVideo(direction, video) {
+        const feedControl = direction > 0 ? nextFeedControl : previousFeedControl;
+        const videoLabel = direction > 0 ? nextVideoLabel : previousVideoLabel;
         const dialog = video.closest('[role="dialog"]');
         const feed = video.closest('[data-e2e="recommend-list"], [data-e2e="feed-list"], main');
         const scope = dialog || feed || document;
@@ -179,9 +179,6 @@ div[class*="DivTopNavDownloadLink"] {
         }
         if (!dialog) window.scrollBy({ top: direction * window.innerHeight * 0.85, behavior: 'smooth' });
     }
-
-    window.tokmacNextVideo = () => navigateVideo(1);
-    window.tokmacPrevVideo = () => navigateVideo(-1);
 
     window.tokmacTogglePlay = function() {
         const v = getActiveVideo();
@@ -225,69 +222,195 @@ div[class*="DivTopNavDownloadLink"] {
         return ['/', '/foryou', '/foryou/'].includes(window.location.pathname);
     }
 
-    function hasAdBadge(container) {
-        const badges = container?.querySelectorAll('[data-e2e="ad-tag"], [data-e2e="ttam-ads-cta"]') ?? [];
-        return Array.from(badges).some(badge => badge.getClientRects().length > 0 &&
-            !badge.closest('[hidden], [aria-hidden="true"]') &&
-            window.getComputedStyle(badge).visibility === 'visible');
+    const feedCardSelector = '[data-e2e="feed-video"], [data-e2e="recommend-list-item-container"], [data-e2e="feed-item"], article';
+    const overlaySelector = '[data-e2e="anchoring-chrome-host"]';
+    const adScopeSelector = `${feedCardSelector}, ${overlaySelector}`;
+    const overlayIDAttribute = 'data-more-menu-item-id';
+    const adMarkerSelector = '[data-e2e="ad-tag"], [data-e2e="ttam-ads-cta"]';
+    const sponsoredLabels = ['ad', 'sponsored', 'sponsored ad', '广告', '廣告', '赞助', '贊助', '赞助广告', '贊助廣告'];
+    const adBadgeSelector = [
+        adMarkerSelector, '[data-e2e="sponsored-tag"], [data-e2e="sponsored-label"], [data-e2e="ad-label"]',
+        ...sponsoredLabels.map(label => `[aria-label="${label}" i]`)
+    ].join(', ');
+
+    function feedItem(video = getActiveVideo()) {
+        if (!video || video.closest('[role="dialog"], [data-e2e="browse-video"]')) return null;
+        const card = video.closest('[data-e2e="feed-video"]') || videoCard(video);
+        if (!card) return null;
+        const wrapper = video.closest('[id^="xgwrapper-"]');
+        const playerID = wrapper?.id.match(/^xgwrapper-\d+-(\d+)$/)?.[1];
+        const id = playerID || videoID(activeVideoLink(video, card));
+        return { video, card, playerID, id, key: id || video };
+    }
+
+    function isVisibleAdBadge(badge) {
+        if (badge.getClientRects().length === 0 || badge.closest('[hidden], [aria-hidden="true"]') ||
+            window.getComputedStyle(badge).visibility !== 'visible') return false;
+        for (let node = badge; node; node = node.parentElement) {
+            if (window.getComputedStyle(node).opacity === '0') return false;
+        }
+        return true;
     }
 
     function watchForFeedAds() {
-        const skipped = new WeakMap();
+        const badgeOwners = new WeakMap();
+        let moving = null;
+        let issuingNavigation = false;
+        let lastMetadataID;
+        let lastMetadataSource;
+        let lastMetadataElement;
+        let metadataIsAd = false;
+        let lastGesture = -Infinity;
+        let suppressGesture = false;
         let timer = null;
 
+        function hasAdBadge(container, owner, addedNodes = []) {
+            if (!container || !owner) return false;
+            let found = false;
+            for (const badge of container.querySelectorAll(adBadgeSelector)) {
+                if (badge.closest(adScopeSelector) !== container || addedNodes.some(node => node.contains(badge))) continue;
+                if (!badge.matches(adMarkerSelector)) {
+                    const labels = [badge.getAttribute('aria-label'), badge.textContent];
+                    if (!labels.some(label => sponsoredLabels.includes(label?.trim().toLowerCase())) ||
+                        badge.closest('[data-e2e="video-desc"], [data-e2e="browse-video-desc"], [data-e2e="comment-level-1"]')) continue;
+                }
+                // A retained badge node belongs to the item it was first seen on.
+                if (!badgeOwners.has(badge)) badgeOwners.set(badge, owner);
+                if (badgeOwners.get(badge) === owner && isVisibleAdBadge(badge)) found = true;
+            }
+            return found;
+        }
+
+        function hasCurrentAd(item) {
+            const overlay = item.playerID && document.querySelector(overlaySelector);
+            const overlayID = overlay?.querySelector(`[${overlayIDAttribute}]`)?.getAttribute(overlayIDAttribute);
+            // Remember the badge's previous owner even while the player and overlay disagree.
+            const overlayAd = hasAdBadge(overlay, overlayID);
+            const cardAd = hasAdBadge(item.card, item.key);
+            return cardAd || (overlayAd && overlayID === item.playerID);
+        }
+
         function schedule() {
-            if (timer === null && !document.hidden && isForYouFeed()) {
+            if (!isForYouFeed()) {
+                moving = null;
+                lastGesture = -Infinity;
+                return;
+            }
+            if (timer === null && !document.hidden) {
                 timer = window.setTimeout(skipCurrentAd, 180);
             }
+        }
+
+        function postpone() {
+            if (timer !== null) window.clearTimeout(timer);
+            timer = null;
+            schedule();
+        }
+
+        function manualNavigation(video) {
+            const item = isForYouFeed() && feedItem(video);
+            if (!item) return true;
+            if (moving?.key === item.key && moving.automatic && window.performance.now() < moving.until) return false;
+            hasCurrentAd(item);
+            moving = { key: item.key, automatic: false };
+            postpone();
+            return true;
+        }
+
+        function navigate(direction, video) {
+            issuingNavigation = true;
+            try { navigateVideo(direction, video); }
+            finally { issuingNavigation = false; }
         }
 
         function skipCurrentAd() {
             timer = null;
             if (document.hidden || document.fullscreenElement || !isForYouFeed() ||
                 document.designMode === 'on' || isTextEntry(document.activeElement)) return;
-            const video = getActiveVideo();
-            if (!video || video.webkitDisplayingFullscreen ||
-                video.closest('[role="dialog"], [data-e2e="browse-video"]')) return;
-
-            const rect = video.getBoundingClientRect();
+            const item = feedItem();
+            if (!item || item.video.webkitDisplayingFullscreen) return;
+            const rect = item.video.getBoundingClientRect();
             const center = window.innerHeight / 2;
             if (rect.top > center || rect.bottom < center) return;
-            const card = video.closest('[data-e2e="feed-video"]') || videoCard(video);
-            if (!card) return;
+            const markedAd = hasCurrentAd(item);
+            if (moving?.key === item.key) return;
+            moving = null;
+            if (!markedAd) {
+                const source = window.__UNIVERSAL_DATA_FOR_REHYDRATION__;
+                const element = document.getElementById('__UNIVERSAL_DATA_FOR_REHYDRATION__');
+                if (lastMetadataID !== item.id || lastMetadataSource !== source || lastMetadataElement !== element) {
+                    lastMetadataID = item.id;
+                    lastMetadataSource = source;
+                    lastMetadataElement = element;
+                    metadataIsAd = matchingMetadata(item.id)?.isAd === true;
+                }
+                if (!metadataIsAd) return;
+            }
 
-            // The shared overlay can still be showing the previous item after a scroll.
-            const wrapper = video.closest('[id^="xgwrapper-0-"]');
-            const playerID = wrapper?.id.match(/^xgwrapper-0-(\d+)$/)?.[1];
-            const overlay = playerID && document.querySelector('[data-e2e="anchoring-chrome-host"]');
-            const overlayID = overlay?.querySelector('[data-more-menu-item-id]')?.getAttribute('data-more-menu-item-id');
-            if (!hasAdBadge(card) && !(overlay && overlayID === playerID && hasAdBadge(overlay))) return;
-
-            const key = playerID || videoID(activeVideoLink(video, card)) || video;
-            if (skipped.get(card) === key) return;
-            skipped.set(card, key);
-            navigateVideo(1, video);
+            moving = { key: item.key, automatic: true, until: window.performance.now() + 800 };
+            navigate(1, item.video);
             schedule();
         }
 
         // Wait for scrolling to settle before using the active player.
-        document.addEventListener('scroll', () => {
-            if (timer !== null) window.clearTimeout(timer);
-            timer = null;
-            schedule();
-        }, { capture: true, passive: true });
+        document.addEventListener('scroll', postpone, { capture: true, passive: true });
+        function onFeedGesture(event) {
+            if (!isForYouFeed() || !event.target?.closest?.(feedCardSelector)) return;
+            const now = window.performance.now();
+            // A wheel or touch gesture can keep firing after the new item begins rendering.
+            if (now - lastGesture >= 180) suppressGesture = !manualNavigation();
+            lastGesture = now;
+            if (suppressGesture && event.cancelable) {
+                event.preventDefault();
+                event.stopImmediatePropagation();
+            } else {
+                postpone();
+            }
+        }
+        for (const event of ['wheel', 'touchmove']) {
+            document.addEventListener(event, onFeedGesture, { capture: true, passive: false });
+        }
+        document.addEventListener('click', event => {
+            if (issuingNavigation || !event.target?.closest?.(feedNavigationControls) || manualNavigation()) return;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+        }, true);
         document.addEventListener('playing', schedule, true);
+        for (const event of ['transitionend', 'animationend']) {
+            document.addEventListener(event, event => {
+                if (event.target?.closest?.(adScopeSelector)) schedule();
+            }, true);
+        }
         document.addEventListener('focusout', schedule);
         document.addEventListener('visibilitychange', schedule);
         window.addEventListener('popstate', schedule);
         window.addEventListener('pageshow', schedule);
-        new MutationObserver(schedule).observe(document, {
+        new MutationObserver(records => {
+            let addedNodes;
+            let check = false;
+            for (const record of records) {
+                if (record.type === 'characterData' && !record.target.parentElement?.closest(adBadgeSelector)) continue;
+                check = true;
+                if (record.attributeName === overlayIDAttribute && record.oldValue) {
+                    // A fresh badge inserted in the same update belongs to the new overlay.
+                    addedNodes ??= records.flatMap(change => Array.from(change.addedNodes));
+                    hasAdBadge(record.target.closest(overlaySelector), record.oldValue, addedNodes);
+                }
+            }
+            if (check) schedule();
+        }).observe(document, {
             subtree: true,
             childList: true,
+            characterData: true,
             attributes: true,
-            attributeFilter: ['data-e2e', 'data-more-menu-item-id', 'hidden', 'aria-hidden', 'src']
+            attributeOldValue: true,
+            attributeFilter: ['data-e2e', overlayIDAttribute, 'aria-label', 'hidden', 'aria-hidden', 'src', 'id']
         });
         schedule();
+        return direction => {
+            const video = getActiveVideo();
+            if (video && manualNavigation(video)) navigate(direction, video);
+        };
     }
 
     window.addEventListener('keydown', function(event) {
@@ -385,5 +508,7 @@ div[class*="DivTopNavDownloadLink"] {
         anchor.remove();
     };
 
-    watchForFeedAds();
+    const navigateManually = watchForFeedAds();
+    window.tokmacNextVideo = () => navigateManually(1);
+    window.tokmacPrevVideo = () => navigateManually(-1);
 })();
