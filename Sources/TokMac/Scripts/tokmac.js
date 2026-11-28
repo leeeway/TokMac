@@ -149,19 +149,22 @@ div[class*="DivTopNavDownloadLink"] {
         } catch (_) { return null; }
     }
 
-    function navigateVideo(direction) {
-        const video = getActiveVideo();
+    function navigateVideo(direction, video = getActiveVideo()) {
         if (!video) return;
         const forward = direction > 0;
-        const feedControl = forward ? '[data-e2e="feed-arrow-down"]' : '[data-e2e="feed-arrow-up"]';
+        const feedControl = forward
+            ? '[data-e2e="feed-arrow-down"], [data-e2e="feed-navigation-next"]'
+            : '[data-e2e="feed-arrow-up"], [data-e2e="feed-navigation-prev"]';
         const videoLabel = forward
             ? 'button[aria-label="Next video" i], button[aria-label="下一个视频"]'
             : 'button[aria-label="Previous video" i], button[aria-label="上一个视频"]';
         const dialog = video.closest('[role="dialog"]');
         const feed = video.closest('[data-e2e="recommend-list"], [data-e2e="feed-list"], main');
         const scope = dialog || feed || document;
-        const button = scope.querySelector(feedControl) || scope.querySelector(videoLabel);
-        if (button && !button.disabled) {
+        const button = scope.querySelector(feedControl) ||
+            (!dialog && isForYouFeed() && document.querySelector(feedControl)) ||
+            scope.querySelector(videoLabel);
+        if (button && !button.disabled && button.getAttribute?.('aria-disabled') !== 'true') {
             button.click();
             return;
         }
@@ -209,9 +212,82 @@ div[class*="DivTopNavDownloadLink"] {
         }
     };
 
-    function isEditing(element) {
+    function isTextEntry(element) {
         return !!element && (element.isContentEditable ||
-            !!element.closest?.('input, textarea, select, [role="textbox"], [role="combobox"], button, a[href], [role="button"]'));
+            !!element.closest?.('input, textarea, select, [role="textbox"], [role="combobox"]'));
+    }
+
+    function isEditing(element) {
+        return isTextEntry(element) || !!element?.closest?.('button, a[href], [role="button"]');
+    }
+
+    function isForYouFeed() {
+        return ['/', '/foryou', '/foryou/'].includes(window.location.pathname);
+    }
+
+    function hasAdBadge(container) {
+        const badges = container?.querySelectorAll('[data-e2e="ad-tag"], [data-e2e="ttam-ads-cta"]') ?? [];
+        return Array.from(badges).some(badge => badge.getClientRects().length > 0 &&
+            !badge.closest('[hidden], [aria-hidden="true"]') &&
+            window.getComputedStyle(badge).visibility === 'visible');
+    }
+
+    function watchForFeedAds() {
+        const skipped = new WeakMap();
+        let timer = null;
+
+        function schedule() {
+            if (timer === null && !document.hidden && isForYouFeed()) {
+                timer = window.setTimeout(skipCurrentAd, 180);
+            }
+        }
+
+        function skipCurrentAd() {
+            timer = null;
+            if (document.hidden || document.fullscreenElement || !isForYouFeed() ||
+                document.designMode === 'on' || isTextEntry(document.activeElement)) return;
+            const video = getActiveVideo();
+            if (!video || video.webkitDisplayingFullscreen ||
+                video.closest('[role="dialog"], [data-e2e="browse-video"]')) return;
+
+            const rect = video.getBoundingClientRect();
+            const center = window.innerHeight / 2;
+            if (rect.top > center || rect.bottom < center) return;
+            const card = video.closest('[data-e2e="feed-video"]') || videoCard(video);
+            if (!card) return;
+
+            // The shared overlay can still be showing the previous item after a scroll.
+            const wrapper = video.closest('[id^="xgwrapper-0-"]');
+            const playerID = wrapper?.id.match(/^xgwrapper-0-(\d+)$/)?.[1];
+            const overlay = playerID && document.querySelector('[data-e2e="anchoring-chrome-host"]');
+            const overlayID = overlay?.querySelector('[data-more-menu-item-id]')?.getAttribute('data-more-menu-item-id');
+            if (!hasAdBadge(card) && !(overlay && overlayID === playerID && hasAdBadge(overlay))) return;
+
+            const key = playerID || videoID(activeVideoLink(video, card)) || video;
+            if (skipped.get(card) === key) return;
+            skipped.set(card, key);
+            navigateVideo(1, video);
+            schedule();
+        }
+
+        // Wait for scrolling to settle before using the active player.
+        document.addEventListener('scroll', () => {
+            if (timer !== null) window.clearTimeout(timer);
+            timer = null;
+            schedule();
+        }, { capture: true, passive: true });
+        document.addEventListener('playing', schedule, true);
+        document.addEventListener('focusout', schedule);
+        document.addEventListener('visibilitychange', schedule);
+        window.addEventListener('popstate', schedule);
+        window.addEventListener('pageshow', schedule);
+        new MutationObserver(schedule).observe(document, {
+            subtree: true,
+            childList: true,
+            attributes: true,
+            attributeFilter: ['data-e2e', 'data-more-menu-item-id', 'hidden', 'aria-hidden', 'src']
+        });
+        schedule();
     }
 
     window.addEventListener('keydown', function(event) {
@@ -308,4 +384,6 @@ div[class*="DivTopNavDownloadLink"] {
         anchor.click();
         anchor.remove();
     };
+
+    watchForFeedAds();
 })();

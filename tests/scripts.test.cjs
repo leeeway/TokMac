@@ -7,6 +7,8 @@ const script = fs.readFileSync(path.join(__dirname, '../Sources/TokMac/Scripts/t
 
 function fixture({ headReady = true, source = 'blob:https://www.tiktok.com/current', id = null, metadata, host = 'www.tiktok.com', frame = false } = {}) {
     const events = {};
+    const timers = new Map();
+    let nextTimer = 0;
     const styles = [];
     const anchors = [];
     const card = { querySelector(selector) {
@@ -18,6 +20,13 @@ function fixture({ headReady = true, source = 'blob:https://www.tiktok.com/curre
     const window = {
         location: { protocol: 'https:', hostname: host, origin: `https://${host}`, pathname: '/foryou' },
         innerWidth: 1000, innerHeight: 800, addEventListener: (name, callback) => events[name] = callback, scrollBy() {},
+        getComputedStyle: () => ({ visibility: 'visible' }),
+        setTimeout(callback) {
+            const id = ++nextTimer;
+            timers.set(id, callback);
+            return id;
+        },
+        clearTimeout: id => timers.delete(id),
         __UNIVERSAL_DATA_FOR_REHYDRATION__: metadata
     };
     window.top = frame ? {} : window;
@@ -32,8 +41,17 @@ function fixture({ headReady = true, source = 'blob:https://www.tiktok.com/curre
         querySelectorAll: () => videos,
         querySelector: () => null
     };
-    vm.runInNewContext(script, { window, document, URL });
-    return { window, document, styles, anchors, events, video, videos };
+    class MutationObserver {
+        constructor(callback) { events.mutation = callback; }
+        observe() {}
+    }
+    vm.runInNewContext(script, { window, document, URL, MutationObserver });
+    function flushTimers() {
+        const scheduled = Array.from(timers.values());
+        timers.clear();
+        for (const callback of scheduled) callback();
+    }
+    return { window, document, styles, anchors, events, video, videos, flushTimers };
 }
 
 test('document-created injection registers helpers before head exists, then installs CSS', () => {
@@ -300,4 +318,118 @@ test('fallback scrolls the container that owns the active player', () => {
     f.window.tokmacNextVideo();
     f.window.tokmacPrevVideo();
     assert.deepEqual(moves, [510, -510]);
+});
+
+function adFixture() {
+    const f = fixture();
+    const badge = { getClientRects: () => [{}], closest: () => null };
+    const card = { querySelectorAll: () => [] };
+    let advances = 0;
+    f.window.location.href = 'https://www.tiktok.com/foryou';
+    f.video.closest = selector => selector.includes('recommend-list-item-container') ? card : null;
+    f.document.querySelector = selector => selector.includes('feed-navigation-next') ? {
+        click() { advances++; }
+    } : null;
+    return { ...f, card, badge, advances: () => advances };
+}
+
+test('only a visible ad marker in the active card causes an automatic advance', () => {
+    const f = adFixture();
+    f.card.textContent = 'Ad Sponsored 广告';
+    f.card.querySelectorAll = selector => selector.includes('sponsored-tag') ? [f.badge] : [];
+    f.flushTimers();
+    assert.equal(f.advances(), 0, 'captions and Creator Paid Partnership labels are not feed ads');
+    const offscreen = {
+        ...f.video,
+        closest: () => ({ querySelectorAll: () => [f.badge] }),
+        getBoundingClientRect: () => ({ top: 810, bottom: 1200, left: 0, right: 500, width: 500, height: 390 })
+    };
+    f.videos.push(offscreen);
+    f.events.playing();
+    f.flushTimers();
+    assert.equal(f.advances(), 0, 'another card is not the active ad');
+
+    let hidden = true;
+    f.badge.closest = () => hidden ? {} : null;
+    f.card.querySelectorAll = selector => selector.includes('data-e2e="ad-tag"') ? [f.badge] : [];
+    f.events.mutation();
+    f.flushTimers();
+    assert.equal(f.advances(), 0);
+    hidden = false;
+    f.events.mutation();
+    f.flushTimers();
+    assert.equal(f.advances(), 1);
+    f.video.currentSrc = 'blob:https://www.tiktok.com/reloaded';
+    f.events.playing();
+    f.events.scroll();
+    f.flushTimers();
+    assert.equal(f.advances(), 1, 'a stalled advance must not click again on playback or scroll signals');
+});
+
+test('a shared overlay must identify the active player before skipping consecutive ads', () => {
+    const f = adFixture();
+    const firstID = '123';
+    let overlayID = 'previous';
+    let hasAd = true;
+    const wrapper = { id: 'xgwrapper-0-' + firstID };
+    const overlay = {
+        querySelector: selector => selector === '[data-more-menu-item-id]' ? { getAttribute: () => overlayID } : null,
+        querySelectorAll: selector => hasAd && selector.includes('ttam-ads-cta') ? [f.badge] : []
+    };
+    const findControl = f.document.querySelector;
+    f.document.querySelector = selector => selector.includes('anchoring-chrome-host') ? overlay : findControl(selector);
+    f.video.closest = selector => ({
+        '[data-e2e="feed-video"]': f.card,
+        '[id^="xgwrapper-0-"]': wrapper
+    })[selector] ?? null;
+
+    f.flushTimers();
+    assert.equal(f.advances(), 0, 'a stale overlay badge does not skip this player');
+    overlayID = firstID;
+    f.events.mutation();
+    f.flushTimers();
+    assert.equal(f.advances(), 1);
+    wrapper.id = 'xgwrapper-0-456';
+    f.events.scroll();
+    f.flushTimers();
+    assert.equal(f.advances(), 1, 'the overlay may still show the ad just skipped');
+    overlayID = '456';
+    f.events.mutation();
+    f.flushTimers();
+    assert.equal(f.advances(), 2);
+    wrapper.id = 'xgwrapper-0-789';
+    overlayID = '789';
+    hasAd = false;
+    f.events.mutation();
+    f.flushTimers();
+    assert.equal(f.advances(), 2, 'stop on the first regular video');
+});
+
+test('auto-skip waits for the For You feed, a centered video and text editing to finish', () => {
+    const f = adFixture();
+    f.card.querySelectorAll = selector => selector.includes('ad-tag') ? [f.badge] : [];
+    f.window.location.pathname = '/@user/video/123';
+    f.flushTimers();
+    assert.equal(f.advances(), 0);
+    f.window.location.pathname = '/foryou';
+    f.document.activeElement = { isContentEditable: true };
+    f.events.popstate();
+    f.flushTimers();
+    assert.equal(f.advances(), 0);
+
+    const visibleRect = f.video.getBoundingClientRect;
+    f.video.getBoundingClientRect = () => ({ top: 550, bottom: 1350, left: 0, right: 500, width: 500, height: 800 });
+    f.document.activeElement = null;
+    f.events.focusout();
+    f.flushTimers();
+    assert.equal(f.advances(), 0);
+    f.video.getBoundingClientRect = visibleRect;
+    f.document.hidden = true;
+    f.events.scroll();
+    f.flushTimers();
+    assert.equal(f.advances(), 0);
+    f.document.hidden = false;
+    f.events.visibilitychange();
+    f.flushTimers();
+    assert.equal(f.advances(), 1);
 });
