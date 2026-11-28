@@ -16,10 +16,13 @@ function fixture({ headReady = true, source = 'blob:https://www.tiktok.com/curre
         const earlier = events[name];
         events[name] = earlier ? event => { earlier(event); callback(event); } : callback;
     }
-    const card = { querySelector(selector) {
-        return selector.includes('/video/') && id ? { href: `https://www.tiktok.com/@user/video/${id}` } : null;
-    }};
+    const links = id ? [{ href: `https://www.tiktok.com/@user/video/${id}` }] : [];
+    const card = {
+        querySelector: selector => selector.includes('/video/') ? links[0] ?? null : null,
+        querySelectorAll: selector => selector === 'a[href]' ? links : []
+    };
     const video = { currentSrc: source, closest: () => card, querySelectorAll: () => [],
+        getClientRects: () => [{}],
         getBoundingClientRect: () => ({ top: 0, bottom: 800, left: 0, right: 500, width: 500, height: 800 }) };
     const videos = [video];
     const window = {
@@ -58,7 +61,9 @@ function fixture({ headReady = true, source = 'blob:https://www.tiktok.com/curre
             if (due <= now && timers.delete(id)) callback();
         }
     }
-    return { window, document, styles, anchors, events, video, videos, flushTimers };
+    let downloadNumber = 0;
+    const downloadInfo = () => window.tokmacGetVideoDownloadInfo(`request-${++downloadNumber}`);
+    return { window, document, styles, anchors, events, video, videos, flushTimers, downloadInfo };
 }
 
 test('document-created injection registers helpers before head exists, then installs CSS', () => {
@@ -72,7 +77,7 @@ test('document-created injection registers helpers before head exists, then inst
 
 test('unrelated recommendations never replace the visible Blob source', () => {
     const f = fixture({ metadata: { recommendations: [{ id: '999', video: { downloadAddr: 'https://cdn.example/other.mp4' } }] } });
-    assert.equal(f.window.tokmacGetVideoDownloadInfo().url, 'blob:https://www.tiktok.com/current');
+    assert.equal(f.downloadInfo().url, 'blob:https://www.tiktok.com/current');
 });
 
 test('matches the visible video ID rather than the first recommendation', () => {
@@ -80,14 +85,14 @@ test('matches the visible video ID rather than the first recommendation', () => 
         { id: '999', video: { downloadAddr: 'https://cdn.example/other.mp4' } },
         { id: '123', video: { downloadAddr: 'https://cdn.example/current.mp4' }, author: { uniqueId: "O'Connor" } }
     ] } });
-    const info = f.window.tokmacGetVideoDownloadInfo();
+    const info = f.downloadInfo();
     assert.equal(info.url, 'https://cdn.example/current.mp4');
     assert.equal(info.author, "O'Connor");
 });
 
 test('uses the actual video source before hydration metadata', () => {
     const f = fixture({ source: 'https://cdn.example/playing.mp4', id: '123', metadata: { id: '123', video: { downloadAddr: 'https://cdn.example/old.mp4' } } });
-    assert.equal(f.window.tokmacGetVideoDownloadInfo().url, 'https://cdn.example/playing.mp4');
+    assert.equal(f.downloadInfo().url, 'https://cdn.example/playing.mp4');
 });
 
 test('current-video links use the active card and remove tracking parameters', () => {
@@ -183,13 +188,13 @@ test('cyclic metadata terminates and cannot select an unrelated URL', () => {
     const metadata = { id: '999', video: { downloadAddr: 'https://cdn.example/other.mp4' } };
     metadata.self = metadata;
     const f = fixture({ id: '123', metadata });
-    assert.equal(f.window.tokmacGetVideoDownloadInfo().isBlob, true);
+    assert.equal(f.downloadInfo().isBlob, true);
 });
 
 test('hidden videos are not selected for download', () => {
     const f = fixture();
     f.video.getBoundingClientRect = () => ({ top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 });
-    assert.equal(f.window.tokmacGetVideoDownloadInfo(), null);
+    assert.equal(f.downloadInfo(), null);
 });
 
 test('native Blob download uses DOM properties and handles quotes without script interpolation', () => {
@@ -264,23 +269,23 @@ test('download and comments target the playing card instead of an edge preview o
     const f = fixture({ source: 'https://cdn.example/playing.mp4' });
     const clicks = [];
     f.video.paused = false;
-    f.video.closest = () => ({ querySelector: selector => selector.includes('feed-comment')
+    f.video.closest = () => ({ querySelectorAll: () => [], querySelector: selector => selector.includes('feed-comment')
         ? { click() { clicks.push('active'); } } : null });
     const preview = {
         ...f.video, paused: true, currentSrc: 'https://cdn.example/preview.mp4',
         getBoundingClientRect: () => ({ top: 300, bottom: 500, left: 999, right: 1100, width: 101, height: 200 }),
-        closest: () => ({ querySelector: selector => selector.includes('feed-comment')
+        closest: () => ({ querySelectorAll: () => [], querySelector: selector => selector.includes('feed-comment')
             ? { click() { clicks.push('preview'); } } : null })
     };
     f.videos.unshift(preview);
     f.document.querySelector = () => ({ click() { clicks.push('global'); } });
-    assert.equal(f.window.tokmacGetVideoDownloadInfo().url, 'https://cdn.example/playing.mp4');
+    assert.equal(f.downloadInfo().url, 'https://cdn.example/playing.mp4');
     f.window.tokmacToggleComments();
     assert.deepEqual(clicks, ['active']);
 
     f.video.paused = true;
     preview.paused = false;
-    assert.equal(f.window.tokmacGetVideoDownloadInfo().url, 'https://cdn.example/playing.mp4');
+    assert.equal(f.downloadInfo().url, 'https://cdn.example/playing.mp4');
 });
 
 test('a fully visible playing clip wins over a larger paused clip', () => {
@@ -290,7 +295,7 @@ test('a fully visible playing clip wins over a larger paused clip', () => {
         ...f.video, paused: false, currentSrc: 'https://cdn.example/playing.mp4',
         getBoundingClientRect: () => ({ top: 100, bottom: 350, left: 600, right: 900, width: 300, height: 250 })
     });
-    assert.equal(f.window.tokmacGetVideoDownloadInfo().url, 'https://cdn.example/playing.mp4');
+    assert.equal(f.downloadInfo().url, 'https://cdn.example/playing.mp4');
 });
 
 test('comments do not fall back to another card when the active card has no button', () => {
@@ -590,12 +595,14 @@ test('layout switching returns to the same video and restores playback after a r
     const hidden = () => ({ top: 850, bottom: 1650, right: 500, left: 0, width: 500, height: 800 });
     const replacement = {
         ...f.video, isConnected: true, paused: true, readyState: 1, duration: 100, currentTime: 0,
+        currentSrc: 'https://cdn.example/102-new.mp4',
         getBoundingClientRect: hidden, getClientRects: () => [{}],
         play() { this.paused = false; return Promise.resolve(); }
     };
     const otherCard = { querySelectorAll: () => [adBadge(otherCard, 'ad-tag')] };
     const preview = {
         ...f.video, paused: false,
+        currentSrc: 'https://cdn.example/101.mp4',
         closest: selector => selector === '[data-e2e="feed-video"]' ? otherCard : null
     };
     f.videos.splice(0, 1, replacement, preview);
@@ -608,6 +615,7 @@ test('layout switching returns to the same video and restores playback after a r
     f.events.playing();
     f.flushTimers();
     assert.equal(f.advances(), 0, 'an ad shown during a resize must not advance the feed');
+    assert.equal(f.window.tokmacGetVideoDownloadInfo('request').waiting, true);
     f.window.tokmacFinishLayoutChange('portrait');
     f.flushTimers();
     assert.equal(scrolls, 1);
@@ -618,6 +626,8 @@ test('layout switching returns to the same video and restores playback after a r
     f.flushTimers();
     assert.equal(scrolls, 1);
     assert.equal(replacement.currentTime, 36, 'continuing playback must not be rewound');
+    for (let i = 0; i < 3; i++) f.flushTimers();
+    assert.equal(f.window.tokmacGetVideoDownloadInfo('request', true).url, 'https://cdn.example/102-new.mp4');
 });
 
 test('layout restoration ignores replaced requests and leaves intentional navigation alone', () => {
@@ -640,7 +650,7 @@ test('layout restoration ignores replaced requests and leaves intentional naviga
 
     f.window.tokmacBeginLayoutChange('another-resize');
     f.video.currentTime = 1;
-    f.events.pointerdown({ isTrusted: true });
+    f.window.tokmacNextVideo();
     f.window.tokmacFinishLayoutChange('another-resize');
     f.flushTimers();
     assert.equal(f.video.currentTime, 1);
@@ -652,4 +662,71 @@ test('layout restoration ignores replaced requests and leaves intentional naviga
     f.window.tokmacFinishLayoutChange('navigation');
     f.flushTimers();
     assert.equal(f.video.currentTime, 0);
+});
+
+test('download confirmation gets a fresh Blob for the original video and rejects a reused player', () => {
+    const f = adFixture();
+    const { player } = sharedOverlay(f);
+    const download = (token, refresh = false) => f.window.tokmacGetVideoDownloadInfo(token, refresh);
+    assert.equal(download('request').url, 'blob:https://www.tiktok.com/current');
+
+    f.window.tokmacBeginLayoutChange('desktop');
+    f.video.currentSrc = 'blob:https://www.tiktok.com/rebuilt';
+    assert.equal(download('request', true).waiting, true);
+    f.window.tokmacFinishLayoutChange('desktop');
+    for (let i = 0; i < 4; i++) f.flushTimers();
+    assert.equal(download('request', true).url, 'blob:https://www.tiktok.com/rebuilt');
+
+    player.id = 'xgwrapper-0-456';
+    f.video.currentSrc = 'blob:https://www.tiktok.com/other';
+    assert.equal(download('request', true), null);
+    assert.equal(download('lost-page-request', true), null);
+    assert.equal(download('new-request').url, 'blob:https://www.tiktok.com/other');
+});
+
+test('layout does not restore an ad that is already leaving and the next ad can still be skipped', () => {
+    const f = adFixture();
+    sharedOverlay(f);
+    f.card.badges = [adBadge(f.card, 'ad-tag')];
+    f.video.currentSrc = 'https://cdn.example/old-ad.mp4';
+    f.video.isConnected = true;
+    f.video.getClientRects = () => [{}];
+    f.card.scrollIntoView = () => assert.fail('the departing ad must not be restored');
+    const visible = f.video.getBoundingClientRect;
+    f.flushTimers();
+    assert.equal(f.advances(), 1);
+    f.window.tokmacBeginLayoutChange('portrait');
+    assert.equal(f.window.tokmacGetVideoDownloadInfo('departing-ad'), null);
+    const following = {
+        ...f.video, currentSrc: 'https://cdn.example/following.mp4',
+        closest: selector => selector === '[data-e2e="feed-video"]' ? followingCard :
+            selector === '[id^="xgwrapper-"]' ? { id: 'xgwrapper-0-456' } : null,
+        getBoundingClientRect: visible
+    };
+    const followingCard = { querySelectorAll: () => followingCard.badges, badges: [] };
+    f.video.getBoundingClientRect = () => ({ top: -800, bottom: 0, left: 0, right: 500, width: 500, height: 800 });
+    f.videos.push(following);
+    f.window.tokmacFinishLayoutChange('portrait');
+    for (let i = 0; i < 5; i++) f.flushTimers();
+    assert.equal(f.downloadInfo().url, 'https://cdn.example/following.mp4');
+    assert.equal(f.advances(), 1);
+    followingCard.badges = [adBadge(followingCard, 'ad-tag')];
+    f.events.mutation();
+    f.flushTimers();
+    assert.equal(f.advances(), 2);
+});
+
+test('non-navigation keys keep the ad watcher paused until layout settles', () => {
+    const f = adFixture();
+    sharedOverlay(f);
+    f.card.badges = [adBadge(f.card, 'ad-tag')];
+    f.window.tokmacBeginLayoutChange('portrait');
+    f.events.keydown(keyEvent('Shift', { isTrusted: true }));
+    f.events.keydown(keyEvent('s', { isTrusted: true, metaKey: true }));
+    f.flushTimers();
+    assert.equal(f.advances(), 0);
+
+    f.window.tokmacFinishLayoutChange('portrait');
+    for (let i = 0; i < 5; i++) f.flushTimers();
+    assert.equal(f.advances(), 1);
 });

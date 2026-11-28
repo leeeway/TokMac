@@ -181,9 +181,9 @@ div[class*="DivTopNavDownloadLink"] {
     }
 
     window.tokmacTogglePlay = function() {
-        endLayoutChange();
-        const v = getActiveVideo();
+        const v = layoutChange ? findAnchoredVideo(layoutChange.anchor) : getActiveVideo();
         if (!v) return;
+        if (layoutChange) layoutChange.anchor.paused = !v.paused;
         if (v.paused) v.play();
         else v.pause();
     };
@@ -254,6 +254,29 @@ div[class*="DivTopNavDownloadLink"] {
     }
 
     let layoutChange = null;
+    let downloadSelection = null;
+
+    function playbackVideoID(video) {
+        return feedItem(video)?.id || videoID(activeVideoLink(video, videoCard(video)));
+    }
+
+    function playbackAnchor(video) {
+        return video && {
+            video, id: playbackVideoID(video), source: video.currentSrc || video.src || video.querySelector?.('source[src]')?.src,
+            time: video.currentTime, paused: video.paused
+        };
+    }
+
+    function findAnchoredVideo(anchor) {
+        if (!anchor) return null;
+        const matches = video => anchor.id ? playbackVideoID(video) === anchor.id :
+            video === anchor.video && !!anchor.source &&
+                (video.currentSrc || video.src || video.querySelector?.('source[src]')?.src) === anchor.source;
+        const active = getActiveVideo();
+        if (active && matches(active)) return active;
+        if (anchor.video.isConnected && matches(anchor.video)) return anchor.video;
+        return Array.from(document.querySelectorAll('video')).find(matches);
+    }
 
     function endLayoutChange() {
         if (!layoutChange) return;
@@ -266,10 +289,8 @@ div[class*="DivTopNavDownloadLink"] {
         const url = window.location.href;
         const previous = layoutChange?.url === url ? layoutChange.anchor : null;
         const video = previous ? null : getActiveVideo();
-        const anchor = previous || (video && {
-            video, id: feedItem(video)?.id, source: video.currentSrc,
-            time: video.currentTime, paused: video.paused
-        });
+        // Let an advance already issued by the ad watcher move the feed forward.
+        const anchor = previous || (feedNavigation.isLeavingAd(video) ? null : playbackAnchor(video));
         if (layoutChange) window.clearTimeout(layoutChange.timer);
         layoutChange = { token, url, forYou: isForYouFeed(), anchor, timer: window.setTimeout(endLayoutChange, 1500) };
         return true;
@@ -288,10 +309,7 @@ div[class*="DivTopNavDownloadLink"] {
             }
             const anchor = change.anchor;
             if (anchor) {
-                const matches = video => anchor.id ? feedItem(video)?.id === anchor.id :
-                    video === anchor.video && video.currentSrc === anchor.source;
-                const video = anchor.video.isConnected && matches(anchor.video) ? anchor.video :
-                    Array.from(document.querySelectorAll('video')).find(matches);
+                const video = findAnchoredVideo(anchor);
                 if (video && video.getClientRects().length > 0) {
                     const item = feedItem(video);
                     const rect = video.getBoundingClientRect();
@@ -314,11 +332,6 @@ div[class*="DivTopNavDownloadLink"] {
         change.timer = window.setTimeout(restore, 32);
     };
 
-    for (const event of ['pointerdown', 'wheel', 'touchstart', 'keydown']) {
-        document.addEventListener(event, event => {
-            if (event.isTrusted) endLayoutChange();
-        }, { capture: true, passive: true });
-    }
     window.addEventListener('popstate', endLayoutChange);
 
     function watchForFeedAds() {
@@ -433,6 +446,7 @@ div[class*="DivTopNavDownloadLink"] {
                 event.preventDefault();
                 event.stopImmediatePropagation();
             } else {
+                if (!suppressGesture && event.isTrusted) endLayoutChange();
                 postpone();
             }
         }
@@ -440,7 +454,8 @@ div[class*="DivTopNavDownloadLink"] {
             document.addEventListener(event, onFeedGesture, { capture: true, passive: false });
         }
         document.addEventListener('click', event => {
-            if (issuingNavigation || !event.target?.closest?.(feedNavigationControls) || manualNavigation()) return;
+            if (issuingNavigation || !event.target?.closest?.(feedNavigationControls)) return;
+            if (manualNavigation()) { endLayoutChange(); return; }
             event.preventDefault();
             event.stopImmediatePropagation();
         }, true);
@@ -477,11 +492,16 @@ div[class*="DivTopNavDownloadLink"] {
         });
         schedule();
         function navigateManually(direction) {
-            endLayoutChange();
             const video = getActiveVideo();
-            if (video && manualNavigation(video)) navigate(direction, video);
+            if (video && manualNavigation(video)) {
+                endLayoutChange();
+                navigate(direction, video);
+            }
         }
-        return { navigateManually, schedule };
+        function isLeavingAd(video) {
+            return !!video && isForYouFeed() && !!moving?.automatic && feedItem(video)?.key === moving.key;
+        }
+        return { navigateManually, schedule, isLeavingAd };
     }
 
     window.addEventListener('keydown', function(event) {
@@ -534,12 +554,9 @@ div[class*="DivTopNavDownloadLink"] {
         return null;
     }
 
-    window.tokmacGetVideoDownloadInfo = function() {
-        const video = getActiveVideo();
+    function downloadInfo(video, id) {
         if (!video) return null;
         const card = videoCard(video);
-        const link = card?.querySelector('a[href*="/video/"]');
-        const id = videoID(link?.href) || videoID(window.location.pathname);
         const metadata = matchingMetadata(id);
         const src = video.currentSrc || video.src;
         let url = httpURL(src);
@@ -564,6 +581,20 @@ div[class*="DivTopNavDownloadLink"] {
             author: metadata?.author?.uniqueId || authorEl?.textContent?.trim() || 'TikTok',
             isBlob: url.startsWith('blob:')
         };
+    }
+
+    window.tokmacGetVideoDownloadInfo = function(token, reuse = false) {
+        if (!token) return null;
+        if (!reuse && downloadSelection?.token !== token) {
+            const video = layoutChange ? null : getActiveVideo();
+            const anchor = layoutChange ? layoutChange.anchor :
+                feedNavigation.isLeavingAd(video) ? null : playbackAnchor(video);
+            downloadSelection = { token, url: window.location.href, anchor };
+        }
+        const selection = downloadSelection;
+        if (selection?.token !== token || selection.url !== window.location.href || !selection.anchor) return null;
+        if (layoutChange) return { waiting: true };
+        return downloadInfo(findAnchoredVideo(selection.anchor), selection.anchor.id);
     };
 
     // The browser streams Blob bytes directly to its native download implementation.

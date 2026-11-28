@@ -300,22 +300,16 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
         showDownloadHUD().setIndeterminate(title: "正在获取视频地址...", subtitle: "")
         downloadHUD?.onCancel = { [weak self] in self?.cancelDownload() }
         beginDownloadTimeout(.extracting, for: id)
-        webView.evaluateJavaScript("window.tokmacGetVideoDownloadInfo && window.tokmacGetVideoDownloadInfo();") { [weak self] result, error in
-            guard let self, self.downloadID == id else { return }
-            guard self.webView.url == pageURL,
-                  let dict = result as? [String: Any], let source = dict["url"] as? String,
-                  let url = URL(string: source), DownloadFile.isVideoSource(url, pageURL: pageURL) else {
-                self.failDownload("请等待视频加载完成或播放后再尝试下载")
-                return
-            }
+        resolveVideoDownload(for: id, page: pageURL, refresh: false) { [weak self] _, author in
+            guard let self else { return }
             self.stopDownloadTimeout()
             self.downloadHUD?.onCancel = nil
             self.downloadHUD?.dismissAnimated()
-            let author = (dict["author"] as? String ?? "TikTok")
+            let safeAuthor = author
                 .replacingOccurrences(of: "/", with: "_")
                 .replacingOccurrences(of: ":", with: "_")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let filename = "\(author)_\(Int(Date().timeIntervalSince1970)).mp4"
+            let filename = "\(safeAuthor)_\(Int(Date().timeIntervalSince1970)).mp4"
             self.promptUserForSaveDestination(suggestedFilename: filename) { [weak self] selectedURL in
                 guard let self, self.downloadID == id else { return }
                 guard let selectedURL else { self.resetDownload(); return }
@@ -323,18 +317,47 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
                     self.failDownload("页面已切换，请重新选择视频")
                     return
                 }
-                self.destinationURL = selectedURL
-                self.showDownloadHUD().setIndeterminate(title: "正在连接视频...", subtitle: selectedURL.lastPathComponent)
+                self.showDownloadHUD().setIndeterminate(title: "正在确认视频地址...", subtitle: selectedURL.lastPathComponent)
                 self.downloadHUD?.onCancel = { [weak self] in self?.cancelDownload() }
-                self.beginDownloadTimeout(.connecting, for: id)
-                var request = URLRequest(url: url)
-                request.setValue("https://www.tiktok.com/", forHTTPHeaderField: "Referer")
-                // WebKit streams both HTTP and Blob URLs and shares the page's cookies.
-                self.webView.startDownload(using: request) { [weak self] download in
-                    guard let self, self.downloadID == id else { download.cancel { _ in }; return }
-                    self.attach(download)
+                self.beginDownloadTimeout(.extracting, for: id)
+                self.resolveVideoDownload(for: id, page: pageURL, refresh: true) { [weak self] url, _ in
+                    guard let self else { return }
+                    self.destinationURL = selectedURL
+                    self.showDownloadHUD().setIndeterminate(title: "正在连接视频...", subtitle: selectedURL.lastPathComponent)
+                    self.beginDownloadTimeout(.connecting, for: id)
+                    var request = URLRequest(url: url)
+                    request.setValue("https://www.tiktok.com/", forHTTPHeaderField: "Referer")
+                    // WebKit streams both HTTP and Blob URLs and shares the page's cookies.
+                    self.webView.startDownload(using: request) { [weak self] download in
+                        guard let self, self.downloadID == id else { download.cancel { _ in }; return }
+                        self.attach(download)
+                    }
                 }
             }
+        }
+    }
+
+    private func resolveVideoDownload(for id: UUID, page: URL?, refresh: Bool, reuse: Bool = false,
+                                      completion: @escaping (URL, String) -> Void) {
+        guard downloadID == id else { return }
+        guard webView.url == page else { failDownload("页面已切换，请重新选择视频"); return }
+        let script = "window.tokmacGetVideoDownloadInfo?.('\(id.uuidString)', \(refresh || reuse)) ?? null"
+        webView.evaluateJavaScript(script) { [weak self] result, _ in
+            guard let self, self.downloadID == id else { return }
+            guard self.webView.url == page else { self.failDownload("页面已切换，请重新选择视频"); return }
+            let info = result as? [String: Any]
+            if info?["waiting"] as? Bool == true {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                    self?.resolveVideoDownload(for: id, page: page, refresh: refresh, reuse: true, completion: completion)
+                }
+                return
+            }
+            guard let source = info?["url"] as? String, let url = URL(string: source),
+                  DownloadFile.isVideoSource(url, pageURL: page) else {
+                self.failDownload(refresh ? "原视频地址已失效，请在原视频上重新下载" : "请等待视频和布局稳定后再尝试下载")
+                return
+            }
+            completion(url, info?["author"] as? String ?? "TikTok")
         }
     }
 

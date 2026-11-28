@@ -438,13 +438,7 @@ namespace TokMac
             try
             {
                 var page = webView.Source;
-                string json = await core.ExecuteScriptAsync("window.tokmacGetVideoDownloadInfo && window.tokmacGetVideoDownloadInfo();").WaitAsync(cts.Token);
-                using var doc = JsonDocument.Parse(json);
-                var root = doc.RootElement;
-                if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("url", out var value) ||
-                    !Uri.TryCreate(value.GetString(), UriKind.Absolute, out var url) || !DownloadFile.IsVideoSource(url, page))
-                    throw new IOException("未检测到当前视频，请等待视频加载后重试");
-                string author = root.TryGetProperty("author", out var auth) ? auth.GetString() ?? "TikTok" : "TikTok";
+                var (_, author) = await ResolveVideoDownloadAsync(core, page, id, refresh: false, cts.Token);
                 foreach (char c in Path.GetInvalidFileNameChars()) author = author.Replace(c, '_');
                 var dialog = new SaveFileDialog
                 {
@@ -454,8 +448,7 @@ namespace TokMac
                     InitialDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads")
                 };
                 if (dialog.ShowDialog(this) != true) return;
-                cts.Token.ThrowIfCancellationRequested();
-                if (webView.Source != page) throw new IOException("页面已切换，请重新选择视频");
+                var (url, _) = await ResolveVideoDownloadAsync(core, page, id, refresh: true, cts.Token);
                 var savedPath = url.Scheme == "blob"
                     ? await PerformBlobDownloadAsync(core, url.AbsoluteUri, dialog.FileName, cts.Token)
                     : await PerformDirectDownloadAsync(core, url.AbsoluteUri, dialog.FileName, cts.Token);
@@ -473,6 +466,50 @@ namespace TokMac
                     isCommittingDownload = false;
                     btnDownload.IsEnabled = true;
                 }
+            }
+        }
+
+        private async Task<(Uri Url, string Author)> ResolveVideoDownloadAsync(CoreWebView2 core, Uri? page,
+            Guid id, bool refresh, CancellationToken cancellation)
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+            deadline.CancelAfter(TimeSpan.FromSeconds(15));
+            bool reuse = refresh;
+            try
+            {
+                while (true)
+                {
+                    deadline.Token.ThrowIfCancellationRequested();
+                    if (browser != core || webView.Source != page)
+                        throw new IOException("页面已切换，请重新选择视频");
+                    string script = $"window.tokmacGetVideoDownloadInfo?.('{id:D}', {(reuse ? "true" : "false")}) ?? null";
+                    string json = await core.ExecuteScriptAsync(script).WaitAsync(deadline.Token);
+                    if (browser != core || webView.Source != page)
+                        throw new IOException("页面已切换，请重新选择视频");
+                    using var doc = JsonDocument.Parse(json);
+                    var info = doc.RootElement;
+                    if (info.ValueKind == JsonValueKind.Object)
+                    {
+                        if (info.TryGetProperty("waiting", out var waiting) && waiting.ValueKind == JsonValueKind.True)
+                        {
+                            reuse = true;
+                            await Task.Delay(80, deadline.Token);
+                            continue;
+                        }
+                        if (info.TryGetProperty("url", out var value) && value.ValueKind == JsonValueKind.String &&
+                            Uri.TryCreate(value.GetString(), UriKind.Absolute, out var url) && DownloadFile.IsVideoSource(url, page))
+                        {
+                            string author = info.TryGetProperty("author", out var name) && name.ValueKind == JsonValueKind.String
+                                ? name.GetString() ?? "TikTok" : "TikTok";
+                            return (url, author);
+                        }
+                    }
+                    throw new IOException(refresh ? "原视频地址已失效，请在原视频上重新下载" : "请等待视频和布局稳定后再尝试下载");
+                }
+            }
+            catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
+            {
+                throw new TimeoutException("获取视频地址超时，请重试");
             }
         }
 
