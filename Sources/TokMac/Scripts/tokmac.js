@@ -260,9 +260,13 @@ div[class*="DivTopNavDownloadLink"] {
         return feedItem(video)?.id || videoID(activeVideoLink(video, videoCard(video)));
     }
 
+    function playbackSource(video) {
+        return video.currentSrc || video.src || video.querySelector?.('source[src]')?.src;
+    }
+
     function playbackAnchor(video) {
         return video && {
-            video, id: playbackVideoID(video), source: video.currentSrc || video.src || video.querySelector?.('source[src]')?.src,
+            video, id: playbackVideoID(video), source: playbackSource(video),
             time: video.currentTime, paused: video.paused
         };
     }
@@ -270,8 +274,7 @@ div[class*="DivTopNavDownloadLink"] {
     function findAnchoredVideo(anchor) {
         if (!anchor) return null;
         const matches = video => anchor.id ? playbackVideoID(video) === anchor.id :
-            video === anchor.video && !!anchor.source &&
-                (video.currentSrc || video.src || video.querySelector?.('source[src]')?.src) === anchor.source;
+            video === anchor.video && !!anchor.source && playbackSource(video) === anchor.source;
         const active = getActiveVideo();
         if (active && matches(active)) return active;
         if (anchor.video.isConnected && matches(anchor.video)) return anchor.video;
@@ -283,6 +286,7 @@ div[class*="DivTopNavDownloadLink"] {
         window.clearTimeout(layoutChange.timer);
         layoutChange = null;
         feedNavigation.schedule();
+        playbackRecovery.consider(getActiveVideo());
     }
 
     window.tokmacBeginLayoutChange = function(token) {
@@ -291,6 +295,7 @@ div[class*="DivTopNavDownloadLink"] {
         const video = previous ? null : getActiveVideo();
         // Let an advance already issued by the ad watcher move the feed forward.
         const anchor = previous || (video?.ended || feedNavigation.isLeavingAd(video) ? null : playbackAnchor(video));
+        playbackRecovery.cancel();
         if (layoutChange) window.clearTimeout(layoutChange.timer);
         layoutChange = { token, url, forYou: isForYouFeed(), anchor, timer: window.setTimeout(endLayoutChange, 1500) };
         return true;
@@ -341,6 +346,86 @@ div[class*="DivTopNavDownloadLink"] {
         if (event.target?.ended && event.target === findAnchoredVideo(layoutChange?.anchor)) endLayoutChange();
     }, true);
     window.addEventListener('popstate', endLayoutChange);
+
+    function watchForPlaybackStalls() {
+        const startupTimeout = 12000;
+        const startupPosition = 0.25;
+        const haveFutureData = 3;
+        const playedSources = new WeakMap();
+        const retriedIDs = new Set();
+        const retriedPlayers = new WeakMap();
+        let pending = null;
+        let scrollTimer = null;
+
+        function cancel() {
+            if (pending) window.clearTimeout(pending.timer);
+            pending = null;
+        }
+
+        function isStalledAtStart(video) {
+            if (layoutChange || scrollTimer !== null || document.hidden || video?.localName !== 'video' || !video.isConnected ||
+                video.paused !== false || video.ended || video.seeking || video.error || video.srcObject ||
+                video.playbackRate <= 0 || video.duration === Infinity ||
+                !(video.currentTime < startupPosition && video.readyState < haveFutureData) ||
+                getActiveVideo() !== video || feedNavigation.isLeavingAd(video)) return false;
+            const { top, bottom } = video.getBoundingClientRect();
+            const midpoint = window.innerHeight / 2;
+            return top <= midpoint && bottom >= midpoint;
+        }
+
+        function consider(video) {
+            if (!isStalledAtStart(video)) return;
+            const source = playbackSource(video);
+            const direct = httpURL(source);
+            if (!direct && !source?.startsWith(`blob:${window.location.origin}/`)) return;
+            const id = playbackVideoID(video);
+            const previousID = retriedPlayers.get(video);
+            if (retriedIDs.has(id) || (previousID !== undefined && (!previousID || !id)) ||
+                playedSources.get(video) === source) return;
+            const page = window.location.href;
+            if (pending?.video === video && pending.source === source && pending.id === id && pending.page === page) return;
+            cancel();
+            const timer = window.setTimeout(() => {
+                pending = null;
+                if (window.location.href !== page || !isStalledAtStart(video) ||
+                    playbackSource(video) !== source || playbackVideoID(video) !== id) return;
+                if (id) retriedIDs.add(id);
+                retriedPlayers.set(video, id);
+                if (direct) video.load();
+                // Loading a Blob-backed player can detach the site's MediaSource.
+                else video.pause();
+                video.play().catch(() => {});
+            }, startupTimeout);
+            pending = { video, source, id, page, timer };
+        }
+
+        for (const name of ['play', 'waiting', 'stalled', 'loadedmetadata']) {
+            document.addEventListener(name, event => consider(event.target), true);
+        }
+        for (const name of ['pause', 'seeking', 'ended', 'emptied', 'playing']) {
+            document.addEventListener(name, event => {
+                if (pending?.video === event.target) cancel();
+            }, true);
+        }
+        document.addEventListener('timeupdate', ({ target: video }) => {
+            if (video.localName !== 'video' || video.currentTime < startupPosition) return;
+            playedSources.set(video, playbackSource(video));
+            if (pending?.video === video) cancel();
+        }, true);
+        document.addEventListener('visibilitychange', () => {
+            cancel();
+            consider(getActiveVideo());
+        });
+        document.addEventListener('scroll', () => {
+            if (scrollTimer !== null) window.clearTimeout(scrollTimer);
+            scrollTimer = window.setTimeout(() => {
+                scrollTimer = null;
+                consider(getActiveVideo());
+            }, 180);
+        }, { capture: true, passive: true });
+        consider(getActiveVideo());
+        return { consider, cancel };
+    }
 
     function watchForFeedAds() {
         const badgeOwners = new WeakMap();
@@ -621,6 +706,7 @@ div[class*="DivTopNavDownloadLink"] {
     };
 
     const feedNavigation = watchForFeedAds();
+    const playbackRecovery = watchForPlaybackStalls();
     window.tokmacNextVideo = () => feedNavigation.navigateManually(1);
     window.tokmacPrevVideo = () => feedNavigation.navigateManually(-1);
 })();

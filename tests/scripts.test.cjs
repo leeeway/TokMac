@@ -55,8 +55,8 @@ function fixture({ headReady = true, source = 'blob:https://www.tiktok.com/curre
         observe() {}
     }
     vm.runInNewContext(script, { window, document, URL, MutationObserver });
-    function flushTimers() {
-        now += 180;
+    function flushTimers(elapsed = 180) {
+        now += elapsed;
         for (const [id, { callback, due }] of Array.from(timers)) {
             if (due <= now && timers.delete(id)) callback();
         }
@@ -398,7 +398,7 @@ test('only a visible ad marker in the active card causes an automatic advance', 
         getBoundingClientRect: () => ({ top: 810, bottom: 1200, left: 0, right: 500, width: 500, height: 390 })
     };
     f.videos.push(offscreen);
-    f.events.playing();
+    f.events.playing({ target: offscreen });
     f.flushTimers();
     assert.equal(f.advances(), 0, 'another card is not the active ad');
 
@@ -413,7 +413,7 @@ test('only a visible ad marker in the active card causes an automatic advance', 
     f.flushTimers();
     assert.equal(f.advances(), 1);
     f.video.currentSrc = 'blob:https://www.tiktok.com/reloaded';
-    f.events.playing();
+    f.events.playing({ target: f.video });
     f.events.scroll();
     f.flushTimers();
     assert.equal(f.advances(), 1, 'a stalled advance must not click again on playback or scroll signals');
@@ -469,7 +469,7 @@ test('manual navigation holds auto-skip until playback moves to another item', (
         if (viaPageButton) f.clickNext(true);
         else f.window.tokmacNextVideo();
         f.flushTimers();
-        f.events.playing();
+        f.events.playing({ target: f.video });
         f.flushTimers();
         assert.equal(f.advances(), 1, 'the old ad can stay on screen after a manual advance');
         player.id = 'xgwrapper-0-456';
@@ -643,7 +643,7 @@ test('layout switching returns to the same video and restores playback after a r
         preview.getBoundingClientRect = hidden;
         scrolls++;
     };
-    f.events.playing();
+    f.events.playing({ target: preview });
     f.flushTimers();
     assert.equal(f.advances(), 0, 'an ad shown during a resize must not advance the feed');
     assert.equal(f.window.tokmacGetVideoDownloadInfo('request').waiting, true);
@@ -785,4 +785,130 @@ test('non-navigation keys keep the ad watcher paused until layout settles', () =
     f.window.tokmacFinishLayoutChange('portrait');
     for (let i = 0; i < 5; i++) f.flushTimers();
     assert.equal(f.advances(), 1);
+});
+
+function startupFixture(source = 'blob:https://www.tiktok.com/current') {
+    const f = adFixture();
+    const { player } = sharedOverlay(f);
+    const actions = [];
+    Object.assign(f.video, {
+        localName: 'video', isConnected: true, paused: false, currentTime: 0, playbackRate: 1,
+        readyState: 1, duration: 30, currentSrc: source,
+        load() { actions.push('load'); this.paused = true; },
+        pause() { actions.push('pause'); this.paused = true; },
+        play() { actions.push('play'); this.paused = false; return Promise.resolve(); }
+    });
+    const signal = (name, target = f.video) => f.events[name]({ target });
+    return { ...f, player, signal, actions };
+}
+
+test('a persistent startup stall retries the same player without moving the feed', () => {
+    for (const [source, retry] of [
+        ['https://cdn.example/current.mp4', ['load', 'play']],
+        ['blob:https://www.tiktok.com/current', ['pause', 'play']]
+    ]) {
+        const f = startupFixture(source);
+        f.signal('play');
+        f.flushTimers(10000);
+        f.signal('waiting');
+        f.flushTimers(1999);
+        assert.deepEqual(f.actions, []);
+        f.flushTimers(1);
+        assert.deepEqual(f.actions, retry);
+        assert.equal(f.video.currentSrc, source);
+        assert.equal(f.advances(), 0);
+
+        f.video.currentSrc = 'blob:https://www.tiktok.com/rebound';
+        f.signal('stalled');
+        f.flushTimers(12000);
+        const rebuilt = { ...f.video };
+        f.videos[0] = rebuilt;
+        f.signal('waiting', rebuilt);
+        f.flushTimers(12000);
+        assert.deepEqual(f.actions, retry, 'a new player or source for the same post does not get a second retry');
+    }
+});
+
+test('normal buffering, replay and pause never trigger recovery', () => {
+    const f = startupFixture();
+    f.signal('waiting');
+    f.flushTimers(1000);
+    f.video.readyState = 3;
+    f.signal('playing');
+    f.video.currentTime = 1;
+    f.signal('timeupdate');
+    f.flushTimers(12000);
+    f.video.currentTime = 0;
+    f.video.readyState = 1;
+    f.signal('waiting');
+    f.flushTimers(12000);
+    assert.deepEqual(f.actions, [], 'a video that already played should not be restarted during a loop');
+
+    f.player.id = 'xgwrapper-0-456';
+    f.video.currentSrc = 'https://cdn.example/new.mp4';
+    f.signal('waiting');
+    f.flushTimers(11999);
+    f.video.paused = true;
+    f.signal('pause');
+    f.flushTimers(12000);
+    assert.deepEqual(f.actions, [], 'a deliberate pause must remain paused');
+    assert.equal(f.advances(), 0);
+});
+
+test('startup recovery revalidates the current player, source, post and page', () => {
+    for (const change of [
+        f => { f.video.isConnected = false; },
+        f => { f.video.currentSrc = 'https://cdn.example/different.mp4'; },
+        f => { f.player.id = 'xgwrapper-0-456'; },
+        f => { f.window.location.href = 'https://www.tiktok.com/following'; },
+        f => { f.video.getBoundingClientRect = () => ({ top: 500, bottom: 1300, left: 0, right: 500, width: 500, height: 800 }); }
+    ]) {
+        const f = startupFixture('https://cdn.example/current.mp4');
+        f.signal('waiting');
+        change(f);
+        f.flushTimers(12000);
+        assert.deepEqual(f.actions, []);
+        assert.equal(f.advances(), 0);
+    }
+});
+
+test('a preloaded video is only eligible for retry after it becomes the active card', () => {
+    const f = startupFixture();
+    const activeRect = f.video.getBoundingClientRect;
+    const hidden = () => ({ top: 900, bottom: 1700, left: 0, right: 500, width: 500, height: 800 });
+    f.video.getBoundingClientRect = hidden;
+    f.signal('waiting');
+    f.flushTimers(12000);
+    assert.deepEqual(f.actions, []);
+
+    f.video.getBoundingClientRect = activeRect;
+    f.events.scroll();
+    f.flushTimers(180);
+    f.flushTimers(12000);
+    assert.deepEqual(f.actions, ['pause', 'play']);
+    assert.equal(f.advances(), 0);
+});
+
+test('page visibility and layout changes give a stalled player a fresh startup window', () => {
+    for (const mode of ['layout', 'visibility']) {
+        const f = startupFixture();
+        f.signal('waiting');
+        f.flushTimers(11999);
+        if (mode === 'layout') {
+            f.window.tokmacBeginLayoutChange('portrait');
+            f.window.tokmacFinishLayoutChange('portrait');
+            for (let tick = 0; tick < 3; tick++) f.flushTimers();
+        } else {
+            f.document.hidden = true;
+            f.signal('visibilitychange');
+            f.flushTimers(12000);
+            f.document.hidden = false;
+            f.signal('visibilitychange');
+        }
+        f.flushTimers(11999);
+        assert.deepEqual(f.actions, []);
+        f.flushTimers(1);
+        assert.deepEqual(f.actions, ['pause', 'play']);
+        assert.equal(f.advances(), 0);
+    }
 });
