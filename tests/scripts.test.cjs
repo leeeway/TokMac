@@ -21,7 +21,7 @@ function fixture({ headReady = true, source = 'blob:https://www.tiktok.com/curre
         querySelector: selector => selector.includes('/video/') ? links[0] ?? null : null,
         querySelectorAll: selector => selector === 'a[href]' ? links : []
     };
-    const video = { currentSrc: source, closest: () => card, querySelectorAll: () => [],
+    const video = { localName: 'video', currentSrc: source, closest: () => card, querySelectorAll: () => [],
         getClientRects: () => [{}],
         getBoundingClientRect: () => ({ top: 0, bottom: 800, left: 0, right: 500, width: 500, height: 800 }) };
     const videos = [video];
@@ -293,7 +293,7 @@ test('a fully visible playing clip wins over a larger paused clip', () => {
     f.video.paused = true;
     f.videos.push({
         ...f.video, paused: false, currentSrc: 'https://cdn.example/playing.mp4',
-        getBoundingClientRect: () => ({ top: 100, bottom: 350, left: 600, right: 900, width: 300, height: 250 })
+        getBoundingClientRect: () => ({ top: 300, bottom: 550, left: 600, right: 900, width: 300, height: 250 })
     });
     assert.equal(f.downloadInfo().url, 'https://cdn.example/playing.mp4');
 });
@@ -531,6 +531,70 @@ test('a page advance that starts first suppresses a simultaneous ad skip', () =>
     assert.equal(f.advances(), 1);
 });
 
+test('a stalled page advance gives the ad watcher one attempt after the deadline', () => {
+    const f = adFixture();
+    sharedOverlay(f);
+    f.card.badges = [adBadge(f.card, 'ad-tag')];
+    f.clickNext(false);
+    f.flushTimers(799);
+    assert.equal(f.advances(), 1);
+    f.flushTimers(1);
+    f.flushTimers(180);
+    assert.equal(f.advances(), 2, 'the original ad stayed centered after the page request');
+    assert.equal(f.clickNext(false).prevented, true);
+    f.flushTimers(800);
+    f.events.mutation();
+    f.flushTimers(1000);
+    assert.equal(f.advances(), 2, 'a stalled retry must not cause a retry loop');
+});
+
+test('a page advance that succeeds before the deadline cannot skip the next regular video', () => {
+    const f = adFixture();
+    const { player, overlay } = sharedOverlay(f);
+    f.card.badges = [adBadge(f.card, 'ad-tag')];
+    f.clickNext(false);
+    f.flushTimers(180);
+    player.id = 'xgwrapper-0-456';
+    overlay.itemID = '456';
+    f.card.badges = [];
+    f.events.scroll();
+    f.flushTimers(800);
+    f.flushTimers(180);
+    assert.equal(f.advances(), 1);
+});
+
+test('a delayed end-of-ad advance does not advance the next card, which can still finish normally', () => {
+    for (const viaKey of [false, true]) {
+        const f = adFixture();
+        const { player, overlay } = sharedOverlay(f);
+        f.card.badges = [adBadge(f.card, 'ad-tag')];
+        f.video.ended = true;
+        f.events.ended({ target: f.video });
+        f.flushTimers();
+        assert.equal(f.advances(), 1);
+
+        player.id = 'xgwrapper-0-456';
+        overlay.itemID = '456';
+        f.video.currentSrc = 'https://cdn.example/normal.mp4';
+        f.video.ended = false;
+        f.card.badges = [];
+        f.events.scroll();
+        f.flushTimers(900);
+        const pageAdvance = () => {
+            if (!viaKey) return f.clickNext(false);
+            const event = keyEvent('ArrowDown', { isTrusted: false });
+            f.events.keydown(event);
+            return event;
+        };
+        assert.equal(pageAdvance().prevented, true);
+        assert.equal(f.advances(), 1);
+
+        f.video.ended = true;
+        f.events.ended({ target: f.video });
+        assert.equal(pageAdvance().prevented, undefined, 'the next item now owns its end-of-video advance');
+    }
+});
+
 test('a coalesced page advance retries once if the ad never starts scrolling', () => {
     for (const moved of [false, true]) {
         const f = adFixture();
@@ -541,7 +605,12 @@ test('a coalesced page advance retries once if the ad never starts scrolling', (
         assert.equal(f.clickNext(false).prevented, true);
         f.flushTimers(799);
         assert.equal(f.advances(), 1);
-        if (moved) f.events.scroll();
+        const originalRect = f.video.getBoundingClientRect;
+        if (moved) {
+            f.video.getBoundingClientRect = () => ({ ...originalRect(), top: -30, bottom: 770 });
+        }
+        f.events.scroll({ target: { id: moved ? 'feed-scroll' : 'side-panel-scroll' } });
+        f.video.getBoundingClientRect = originalRect;
         f.flushTimers(1);
         assert.equal(f.advances(), moved ? 1 : 2);
         f.flushTimers(800);
@@ -571,6 +640,8 @@ test('playback shortcuts leave page-generated keyboard navigation to the page', 
     assert.equal(pageKey.prevented, undefined);
     assert.equal(pageKey.stopped, undefined);
     assert.equal(f.advances(), 0);
+    assert.equal(f.clickNext(false).prevented, undefined, 'the page can delegate the key event to its button');
+    assert.equal(f.advances(), 1);
 });
 
 test('a page-generated next key is coalesced with the pending ad advance', () => {
@@ -804,6 +875,32 @@ test('download confirmation keeps the original Blob after layout and rejects a r
     assert.equal(download('request', true), null);
     assert.equal(download('lost-page-request', true), null);
     assert.equal(download('new-request').url, 'blob:https://www.tiktok.com/other');
+});
+
+test('a download started after layout still selects the paused centered post over a playing edge preview', () => {
+    const f = adFixture();
+    const { overlay } = sharedOverlay(f);
+    f.video.paused = true;
+    f.window.tokmacBeginLayoutChange('desktop');
+    f.window.tokmacFinishLayoutChange('desktop');
+    for (let i = 0; i < 4; i++) f.flushTimers();
+
+    const previewCard = { querySelectorAll: selector => selector === 'a[href]'
+        ? [{ href: 'https://www.tiktok.com/@next/video/456' }] : [] };
+    const preview = {
+        ...f.video, paused: false, currentSrc: 'https://cdn.example/preview.mp4',
+        getBoundingClientRect: () => ({ top: 680, bottom: 1480, left: 0, right: 500, width: 500, height: 800 }),
+        closest: selector => selector === '[data-e2e="feed-video"]' ? previewCard :
+            selector === '[id^="xgwrapper-"]' ? { id: 'xgwrapper-0-456' } : null
+    };
+    f.videos.push(preview);
+    overlay.itemID = null;
+    const download = (token, reuse = false) => f.window.tokmacGetVideoDownloadInfo(token, reuse);
+    assert.equal(download('request').url, f.video.currentSrc);
+    assert.equal(download('request', true).url, f.video.currentSrc);
+
+    f.videos.shift();
+    assert.equal(download('only-edge-preview'), null, 'an off-center preview is not a download candidate');
 });
 
 test('a mismatched overlay blocks save confirmation when the player changes source during layout', () => {

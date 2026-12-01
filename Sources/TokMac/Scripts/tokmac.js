@@ -58,11 +58,12 @@ div[class*="DivTopNavDownloadLink"] {
         e.stopImmediatePropagation();
     }, true);
 
-    function getActiveVideo() {
+    function getActiveVideo(requireCenter = false) {
         const { innerWidth: width, innerHeight: height } = window;
         let best = null;
         for (const video of document.querySelectorAll('video')) {
             const rect = video.getBoundingClientRect();
+            if (requireCenter && (rect.top > height / 2 || rect.bottom <= height / 2)) continue;
             const visibleWidth = Math.min(rect.right, width) - Math.max(rect.left, 0);
             const visibleHeight = Math.min(rect.bottom, height) - Math.max(rect.top, 0);
             if (visibleWidth <= 0 || visibleHeight <= 0) continue;
@@ -224,6 +225,10 @@ div[class*="DivTopNavDownloadLink"] {
         return ['/', '/foryou', '/foryou/'].includes(window.location.pathname);
     }
 
+    function isVideoFeed() {
+        return isForYouFeed() || /^\/(following|friends)\/?$/.test(window.location.pathname);
+    }
+
     const feedCardSelector = '[data-e2e="feed-video"], [data-e2e="recommend-list-item-container"], [data-e2e="feed-item"], article';
     const overlaySelector = '[data-e2e="anchoring-chrome-host"]';
     const adScopeSelector = `${feedCardSelector}, ${overlaySelector}`;
@@ -235,7 +240,7 @@ div[class*="DivTopNavDownloadLink"] {
         ...sponsoredLabels.map(label => `[aria-label="${label}" i]`)
     ].join(', ');
 
-    function feedItem(video = getActiveVideo()) {
+    function feedItem(video = getActiveVideo(true)) {
         if (!video || video.closest('[role="dialog"], [data-e2e="browse-video"]')) return null;
         const card = video.closest('[data-e2e="feed-video"]') || videoCard(video);
         if (!card) return null;
@@ -297,7 +302,7 @@ div[class*="DivTopNavDownloadLink"] {
     window.tokmacBeginLayoutChange = function(token) {
         const url = window.location.href;
         const previous = layoutChange?.url === url ? layoutChange.anchor : null;
-        const video = previous ? null : getActiveVideo();
+        const video = previous ? null : getActiveVideo(isVideoFeed());
         // Let an advance already issued by the ad watcher move the feed forward.
         const anchor = previous || (video?.ended || feedNavigation.isLeavingAd(video) ? null : playbackAnchor(video));
         playbackRecovery.cancel();
@@ -469,8 +474,10 @@ div[class*="DivTopNavDownloadLink"] {
 
     function watchForFeedAds() {
         const advanceTimeout = 800;
+        const endedAdvanceTimeout = 3 * advanceTimeout;
         const badgeOwners = new WeakMap();
         let moving = null;
+        let endedAdvance = null;
         let issuingNavigation = false;
         let lastMetadataID;
         let lastMetadataSource;
@@ -509,6 +516,7 @@ div[class*="DivTopNavDownloadLink"] {
         function schedule() {
             if (!isForYouFeed()) {
                 moving = null;
+                endedAdvance = null;
                 lastGesture = -Infinity;
                 return;
             }
@@ -523,17 +531,30 @@ div[class*="DivTopNavDownloadLink"] {
             schedule();
         }
 
+        function rememberAdvance(item, kind) {
+            return {
+                kind, key: item.key, video: item.video, source: playbackSource(item.video),
+                page: window.location.href, top: item.video.getBoundingClientRect().top,
+                until: window.performance.now() + advanceTimeout
+            };
+        }
+
+        function stillOnOrigin(move, item) {
+            if (!item || item.key !== move.key || item.video !== move.video || playbackSource(item.video) !== move.source ||
+                move.page !== window.location.href || move.scrolled ||
+                Math.abs(item.video.getBoundingClientRect().top - move.top) > 2) return false;
+            const overlayID = item.playerID && overlayVideoID(document.querySelector(overlaySelector));
+            return !overlayID || overlayID === item.playerID;
+        }
+
         function retryPageAdvance(move) {
             if (move.retryQueued) return;
             move.retryQueued = true;
             window.setTimeout(() => {
-                if (moving !== move || move.scrolled || layoutChange || document.hidden || document.fullscreenElement ||
-                    !isForYouFeed() || isTextEntry(document.activeElement)) return;
+                if (moving !== move || layoutChange || document.hidden || document.fullscreenElement ||
+                    !isForYouFeed() || document.designMode === 'on' || isTextEntry(document.activeElement)) return;
                 const item = feedItem();
-                if (!item || item.key !== move.key || item.video !== move.video || playbackSource(item.video) !== move.source ||
-                    Math.abs(item.video.getBoundingClientRect().top - move.top) > 2) return;
-                const overlayID = item.playerID && overlayVideoID(document.querySelector(overlaySelector));
-                if (overlayID && overlayID !== item.playerID) return;
+                if (!stillOnOrigin(move, item) || item.video.webkitDisplayingFullscreen) return;
                 move.until = window.performance.now() + advanceTimeout;
                 navigate(1, item.video);
                 schedule();
@@ -542,13 +563,24 @@ div[class*="DivTopNavDownloadLink"] {
 
         function prepareNavigation(video, pageAdvance = false) {
             const item = isForYouFeed() && feedItem(video);
+            const now = window.performance.now();
+            if (pageAdvance && endedAdvance?.adSkip && endedAdvance.page === window.location.href && now < endedAdvance.until &&
+                (item?.key !== endedAdvance.key || playbackSource(item.video) !== endedAdvance.source)) return false;
             if (!item) return true;
-            if (moving?.key === item.key && moving.automatic && window.performance.now() < moving.until) {
-                if (pageAdvance) retryPageAdvance(moving);
-                return false;
+            if (moving?.key === item.key && now < moving.until) {
+                if (moving.kind === 'ad') {
+                    if (pageAdvance) retryPageAdvance(moving);
+                    return false;
+                }
+                // The page's keyboard handler can invoke its own next button synchronously.
+                if (moving.kind === 'page' && pageAdvance) return true;
             }
             hasCurrentAd(item);
-            moving = { key: item.key, automatic: false };
+            moving = pageAdvance ? rememberAdvance(item, 'page') : { key: item.key, kind: 'manual' };
+            if (pageAdvance) {
+                const move = moving;
+                window.setTimeout(() => { if (moving === move) schedule(); }, advanceTimeout);
+            }
             postpone();
             return true;
         }
@@ -569,8 +601,12 @@ div[class*="DivTopNavDownloadLink"] {
             const center = window.innerHeight / 2;
             if (rect.top > center || rect.bottom < center) return;
             const markedAd = hasCurrentAd(item);
-            if (moving?.key === item.key) return;
-            moving = null;
+            const retryPage = moving?.key === item.key && moving.kind === 'page';
+            if (moving?.key === item.key) {
+                if (!retryPage || window.performance.now() < moving.until || !stillOnOrigin(moving, item)) return;
+            } else {
+                moving = null;
+            }
             if (!markedAd) {
                 const source = window.__UNIVERSAL_DATA_FOR_REHYDRATION__;
                 const element = document.getElementById('__UNIVERSAL_DATA_FOR_REHYDRATION__');
@@ -583,17 +619,18 @@ div[class*="DivTopNavDownloadLink"] {
                 if (!metadataIsAd) return;
             }
 
-            moving = {
-                key: item.key, video: item.video, source: playbackSource(item.video),
-                automatic: true, top: rect.top, until: window.performance.now() + advanceTimeout
-            };
+            moving = rememberAdvance(item, 'ad');
+            moving.retryQueued = retryPage;
+            if (endedAdvance?.key === item.key && endedAdvance.page === moving.page &&
+                endedAdvance.source === moving.source) endedAdvance.adSkip = true;
             navigate(1, item.video);
             schedule();
         }
 
         // Wait for scrolling to settle before using the active player.
         document.addEventListener('scroll', () => {
-            if (moving?.automatic) moving.scrolled = true;
+            if (moving?.video && !moving.scrolled &&
+                Math.abs(moving.video.getBoundingClientRect().top - moving.top) > 2) moving.scrolled = true;
             postpone();
         }, { capture: true, passive: true });
         function onFeedGesture(event) {
@@ -619,6 +656,17 @@ div[class*="DivTopNavDownloadLink"] {
             if (prepareNavigation(undefined, pageAdvance)) { endLayoutChange(); return; }
             event.preventDefault();
             event.stopImmediatePropagation();
+        }, true);
+        window.addEventListener('ended', event => {
+            if (event.target?.localName !== 'video' || !event.target.ended || !isForYouFeed()) return;
+            const item = feedItem(event.target);
+            if (!item || (feedItem()?.video !== item.video && moving?.video !== item.video)) return;
+            // A page callback can arrive after the next card has already taken over the shared button.
+            endedAdvance = {
+                key: item.key, source: playbackSource(item.video), page: window.location.href,
+                adSkip: moving?.kind === 'ad' && moving.video === item.video && moving.key === item.key,
+                until: window.performance.now() + endedAdvanceTimeout
+            };
         }, true);
         document.addEventListener('playing', schedule, true);
         for (const event of ['transitionend', 'animationend']) {
@@ -660,7 +708,7 @@ div[class*="DivTopNavDownloadLink"] {
             }
         }
         function isLeavingAd(video) {
-            return !!video && isForYouFeed() && !!moving?.automatic && feedItem(video)?.key === moving.key;
+            return !!video && isForYouFeed() && moving?.kind === 'ad' && feedItem(video)?.key === moving.key;
         }
         function acceptsPageAdvance() {
             if (!prepareNavigation(undefined, true)) return false;
@@ -732,7 +780,8 @@ div[class*="DivTopNavDownloadLink"] {
         const card = videoCard(video);
         const item = feedItem(video);
         const linkID = videoID(activeVideoLink(video, item?.card || card));
-        const overlayID = item?.playerID && getActiveVideo() === video && overlayVideoID(document.querySelector(overlaySelector));
+        const overlayID = item?.playerID && getActiveVideo(isVideoFeed()) === video &&
+            overlayVideoID(document.querySelector(overlaySelector));
         if (id && ((linkID && linkID !== id) || (overlayID && overlayID !== id))) return { waiting: true };
         const metadata = matchingMetadata(id);
         // A reused player can expose the next source while its post ID still describes the old video.
@@ -760,7 +809,7 @@ div[class*="DivTopNavDownloadLink"] {
     window.tokmacGetVideoDownloadInfo = function(token, reuse = false) {
         if (!token) return null;
         if (!reuse && downloadSelection?.token !== token) {
-            const video = layoutChange ? null : getActiveVideo();
+            const video = layoutChange ? null : getActiveVideo(isVideoFeed());
             const anchor = layoutChange ? layoutChange.anchor :
                 feedNavigation.isLeavingAd(video) ? null : playbackAnchor(video);
             downloadSelection = { token, url: window.location.href, anchor };
