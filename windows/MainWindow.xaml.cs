@@ -55,7 +55,7 @@ namespace TokMac
             public required string Url { get; init; }
             public required string TemporaryPath { get; init; }
             public CoreWebView2DownloadOperation? Operation { get; set; }
-            public TaskCompletionSource<bool> Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            public TaskCompletionSource<DownloadProgressTimeout> Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
             public TaskCompletionSource<bool> Completed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
             public EventHandler<object>? ProgressHandler { get; set; }
             public EventHandler<object>? StateHandler { get; set; }
@@ -267,13 +267,16 @@ namespace TokMac
                 return;
             }
             request.Operation = operation;
+            var transferTimeout = new DownloadProgressTimeout(TimeSpan.FromSeconds(30), TimeProvider.System);
             e.Handled = true;
             e.ResultFilePath = request.TemporaryPath;
             request.ProgressHandler = (_, _) =>
             {
                 if (pendingBlob != request || downloadCts?.IsCancellationRequested != false) return;
+                long received = operation.BytesReceived;
+                transferTimeout.RecordBytes(received);
                 long total = (long)Math.Min(operation.TotalBytesToReceive ?? 0, (ulong)long.MaxValue);
-                if (total > 0) UpdateHUDProgress((double)operation.BytesReceived / total, operation.BytesReceived, total);
+                if (total > 0) UpdateHUDProgress((double)received / total, received, total);
             };
             request.StateHandler = (_, _) =>
             {
@@ -283,7 +286,7 @@ namespace TokMac
             };
             operation.BytesReceivedChanged += request.ProgressHandler;
             operation.StateChanged += request.StateHandler;
-            request.Started.TrySetResult(true);
+            request.Started.TrySetResult(transferTimeout);
         }
 
         // MARK: - Actions
@@ -562,35 +565,53 @@ namespace TokMac
             ShowHUDIndeterminate("正在提取视频流...", Path.GetFileName(destination));
             try
             {
-                // JSON encoding also handles apostrophes, backslashes, and line breaks.
-                await core.ExecuteScriptAsync($"window.tokmacDownloadBlob({JsonSerializer.Serialize(url)});").WaitAsync(token);
-                await request.Started.Task.WaitAsync(TimeSpan.FromSeconds(15), token);
-                await request.Completed.Task.WaitAsync(token);
+                DownloadProgressTimeout transferTimeout;
+                using (var startDeadline = CancellationTokenSource.CreateLinkedTokenSource(token))
+                {
+                    startDeadline.CancelAfter(TimeSpan.FromSeconds(15));
+                    try
+                    {
+                        // JSON encoding also handles apostrophes, backslashes, and line breaks.
+                        await core.ExecuteScriptAsync($"window.tokmacDownloadBlob({JsonSerializer.Serialize(url)});")
+                            .WaitAsync(startDeadline.Token);
+                        transferTimeout = await request.Started.Task.WaitAsync(startDeadline.Token);
+                    }
+                    catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                    {
+                        throw new TimeoutException("启动视频下载超时，请重试");
+                    }
+                }
+                await transferTimeout.WaitAsync(request.Completed.Task, token);
                 return await CommitDownloadAsync(request.TemporaryPath, destination, token);
             }
             finally
             {
+                if (pendingBlob == request) pendingBlob = null;
                 try
                 {
                     if (request.Operation is { } operation)
                     {
-                        if (operation.State == CoreWebView2DownloadState.InProgress)
+                        try
                         {
-                            operation.Cancel();
-                            try { await request.Completed.Task.WaitAsync(TimeSpan.FromSeconds(5)); }
-                            catch (Exception) when (token.IsCancellationRequested) { }
+                            if (operation.State == CoreWebView2DownloadState.InProgress)
+                            {
+                                operation.Cancel();
+                                await request.Completed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                            }
                         }
-                        operation.BytesReceivedChanged -= request.ProgressHandler;
-                        operation.StateChanged -= request.StateHandler;
+                        finally
+                        {
+                            operation.BytesReceivedChanged -= request.ProgressHandler;
+                            operation.StateChanged -= request.StateHandler;
+                        }
                     }
                 }
-                catch (Exception error) when (token.IsCancellationRequested && error is COMException or InvalidOperationException)
+                catch (Exception error) when (error is IOException or TimeoutException or COMException or InvalidOperationException)
                 {
-                    // The browser may already have released this native download.
+                    // Cleanup must preserve the original cancellation or timeout.
                 }
                 finally
                 {
-                    if (pendingBlob == request) pendingBlob = null;
                     DownloadFile.Cleanup(request.TemporaryPath);
                 }
             }

@@ -22,7 +22,9 @@ internal static class DownloadHttpTests
         await StalledBodyFailsWithoutCommitting();
         await UserCancellationRemainsCancellation();
         await CompleteBodyCopiesAndReportsProgress();
-        Console.WriteLine("9 HTTP download regression checks passed.");
+        await BlobTransferExpiresOnlyWithoutProgress();
+        await BlobCompletionPreservesCancellationAndErrors();
+        Console.WriteLine("11 download regression checks passed.");
     }
 
     private static void Check(bool condition, string message)
@@ -95,6 +97,50 @@ internal static class DownloadHttpTests
         await DownloadHttpClient.CopyBodyAsync(source, destination, payload.Length, written => progress = written,
             TimeSpan.FromSeconds(2), CancellationToken.None);
         Check(progress == payload.Length && destination.ToArray().AsSpan().SequenceEqual(payload), "Complete transfers must keep all bytes and report progress");
+    }
+
+    private sealed class ProgressClock : TimeProvider
+    {
+        internal TimeSpan Time { get; set; }
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => Time.Ticks;
+    }
+
+    private static async Task BlobTransferExpiresOnlyWithoutProgress()
+    {
+        var clock = new ProgressClock();
+        var timeout = new DownloadProgressTimeout(TimeSpan.FromSeconds(30), clock);
+        clock.Time = TimeSpan.FromSeconds(24);
+        timeout.RecordBytes(10);
+        Check(timeout.Remaining == TimeSpan.FromSeconds(30), "New bytes must restart the idle deadline");
+        clock.Time = TimeSpan.FromSeconds(53);
+        timeout.RecordBytes(10);
+        timeout.RecordBytes(8);
+        Check(timeout.Remaining == TimeSpan.FromSeconds(1), "Duplicate progress must not extend the deadline");
+        clock.Time = TimeSpan.FromSeconds(54);
+        var incomplete = new TaskCompletionSource<bool>();
+        try { await timeout.WaitAsync(incomplete.Task, CancellationToken.None); }
+        catch (TimeoutException) { return; }
+        throw new Exception("The stalled Blob download did not time out");
+    }
+
+    private static async Task BlobCompletionPreservesCancellationAndErrors()
+    {
+        var timeout = new DownloadProgressTimeout(TimeSpan.FromSeconds(30), TimeProvider.System);
+        await timeout.WaitAsync(Task.CompletedTask, CancellationToken.None);
+
+        using var cancellation = new CancellationTokenSource();
+        var incomplete = new TaskCompletionSource<bool>();
+        var canceled = timeout.WaitAsync(incomplete.Task, cancellation.Token);
+        cancellation.Cancel();
+        try { await canceled; }
+        catch (OperationCanceledException) { Check(canceled.IsCanceled, "User cancellation must remain cancellation"); }
+        Check(canceled.IsCanceled, "The pending Blob wait did not end when canceled");
+
+        var error = new IOException("Native download interrupted");
+        try { await timeout.WaitAsync(Task.FromException(error), CancellationToken.None); }
+        catch (IOException observed) when (observed == error) { return; }
+        throw new Exception("The native download failure was lost");
     }
 
     private sealed class Transport : HttpMessageHandler

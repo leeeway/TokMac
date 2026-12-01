@@ -494,7 +494,7 @@ test('a pending auto-skip absorbs a late manual click on the same item', () => {
     assert.equal(f.advances(), 2, 'manual retry remains available if the page stalled');
 });
 
-test('page-driven auto-scroll can advance even while TokMac is skipping an ad', () => {
+test('page-driven auto-scroll and ad skipping request one advance on the same card', () => {
     const f = adFixture();
     const { player } = sharedOverlay(f);
     f.card.badges = [adBadge(f.card, 'ad-tag')];
@@ -502,16 +502,51 @@ test('page-driven auto-scroll can advance even while TokMac is skipping an ad', 
     assert.equal(f.advances(), 1);
 
     const pageClick = f.clickNext(false);
-    assert.equal(pageClick.prevented, undefined);
-    assert.equal(pageClick.stopped, undefined);
-    assert.equal(f.advances(), 2);
+    assert.equal(pageClick.prevented, true);
+    assert.equal(pageClick.stopped, true);
+    assert.equal(f.advances(), 1);
     assert.equal(f.clickNext(true).prevented, true, 'physical inputs still avoid double advances');
 
     player.id = 'xgwrapper-0-456';
+    f.card.badges = [];
+    f.events.scroll();
+    f.flushTimers(800);
+    assert.equal(f.advances(), 1, 'the pending page request must not skip the following regular video');
+
+    assert.equal(f.clickNext(false).prevented, undefined, 'the next regular video can still auto-scroll');
+    assert.equal(f.advances(), 2);
+    player.id = 'xgwrapper-0-789';
     f.card.badges = [adBadge(f.card, 'ad-tag')];
     f.events.scroll();
     f.flushTimers();
     assert.equal(f.advances(), 3, 'ad detection resumes on the next item');
+});
+
+test('a page advance that starts first suppresses a simultaneous ad skip', () => {
+    const f = adFixture();
+    sharedOverlay(f);
+    f.card.badges = [adBadge(f.card, 'ad-tag')];
+    assert.equal(f.clickNext(false).prevented, undefined);
+    f.flushTimers();
+    assert.equal(f.advances(), 1);
+});
+
+test('a coalesced page advance retries once if the ad never starts scrolling', () => {
+    for (const moved of [false, true]) {
+        const f = adFixture();
+        sharedOverlay(f);
+        f.card.badges = [adBadge(f.card, 'ad-tag')];
+        f.flushTimers();
+        assert.equal(f.clickNext(false).prevented, true);
+        assert.equal(f.clickNext(false).prevented, true);
+        f.flushTimers(799);
+        assert.equal(f.advances(), 1);
+        if (moved) f.events.scroll();
+        f.flushTimers(1);
+        assert.equal(f.advances(), moved ? 1 : 2);
+        f.flushTimers(800);
+        assert.equal(f.advances(), moved ? 1 : 2, 'a buffered page advance can only be replayed once');
+    }
 });
 
 test('playback shortcuts leave page-generated keyboard navigation to the page', () => {
@@ -521,6 +556,18 @@ test('playback shortcuts leave page-generated keyboard navigation to the page', 
     assert.equal(pageKey.prevented, undefined);
     assert.equal(pageKey.stopped, undefined);
     assert.equal(f.advances(), 0);
+});
+
+test('a page-generated next key is coalesced with the pending ad advance', () => {
+    const f = adFixture();
+    sharedOverlay(f);
+    f.card.badges = [adBadge(f.card, 'ad-tag')];
+    f.flushTimers();
+    const pageKey = keyEvent('ArrowDown', { isTrusted: false });
+    f.events.keydown(pageKey);
+    assert.equal(pageKey.prevented, true);
+    assert.equal(pageKey.stopped, true);
+    assert.equal(f.advances(), 1);
 });
 
 test('scroll input on the active ad does not schedule a second advance', () => {
@@ -617,6 +664,7 @@ test('auto-skip waits for the For You feed, a centered video and text editing to
 test('layout switching returns to the same video and restores playback after a re-render', () => {
     const f = adFixture();
     sharedOverlay(f);
+    f.window.__UNIVERSAL_DATA_FOR_REHYDRATION__ = { id: '123', video: { downloadAddr: 'https://cdn.example/102-new.mp4' } };
     f.video.currentTime = 32;
     f.video.paused = false;
     f.window.tokmacBeginLayoutChange('portrait');
@@ -720,29 +768,48 @@ test('layout restoration releases a finished video so the page can auto-scroll',
     }
 });
 
-test('download confirmation gets a fresh Blob for the original video and rejects a reused player', () => {
+test('download confirmation keeps the original Blob after layout and rejects a reused player', () => {
     const f = adFixture();
-    const { player } = sharedOverlay(f);
+    const { player, overlay } = sharedOverlay(f);
     const download = (token, refresh = false) => f.window.tokmacGetVideoDownloadInfo(token, refresh);
     assert.equal(download('request').url, 'blob:https://www.tiktok.com/current');
 
     f.window.tokmacBeginLayoutChange('desktop');
-    f.video.currentSrc = 'blob:https://www.tiktok.com/rebuilt';
     assert.equal(download('request', true).waiting, true);
     f.window.tokmacFinishLayoutChange('desktop');
     for (let i = 0; i < 4; i++) f.flushTimers();
-    assert.equal(download('request', true).url, 'blob:https://www.tiktok.com/rebuilt');
+    assert.equal(download('request', true).url, 'blob:https://www.tiktok.com/current');
 
-    player.id = 'xgwrapper-0-456';
     f.video.currentSrc = 'blob:https://www.tiktok.com/other';
+    assert.equal(download('request', true), null, 'a new Blob cannot inherit an unchanged player or overlay ID');
+
+    overlay.itemID = '456';
+    assert.equal(download('request', true).waiting, true, 'disagreeing identifiers must settle before accepting a download');
+    player.id = 'xgwrapper-0-456';
     assert.equal(download('request', true), null);
     assert.equal(download('lost-page-request', true), null);
     assert.equal(download('new-request').url, 'blob:https://www.tiktok.com/other');
 });
 
+test('a mismatched overlay blocks save confirmation when the player changes source during layout', () => {
+    const f = adFixture();
+    const { player, overlay } = sharedOverlay(f);
+    const download = (token, refresh = false) => f.window.tokmacGetVideoDownloadInfo(token, refresh);
+    assert.equal(download('request').url, 'blob:https://www.tiktok.com/current');
+    f.window.tokmacBeginLayoutChange('desktop');
+    f.video.currentSrc = 'https://cdn.example/other.mp4';
+    overlay.itemID = '456';
+    f.window.tokmacFinishLayoutChange('desktop');
+    for (let i = 0; i < 4; i++) f.flushTimers();
+    assert.equal(download('request', true).waiting, true);
+    player.id = 'xgwrapper-0-456';
+    assert.equal(download('request', true), null);
+    assert.equal(download('new-request').url, 'https://cdn.example/other.mp4');
+});
+
 test('layout does not restore an ad that is already leaving and the next ad can still be skipped', () => {
     const f = adFixture();
-    sharedOverlay(f);
+    const { overlay } = sharedOverlay(f);
     f.card.badges = [adBadge(f.card, 'ad-tag')];
     f.video.currentSrc = 'https://cdn.example/old-ad.mp4';
     f.video.isConnected = true;
@@ -762,6 +829,7 @@ test('layout does not restore an ad that is already leaving and the next ad can 
     const followingCard = { querySelectorAll: () => followingCard.badges, badges: [] };
     f.video.getBoundingClientRect = () => ({ top: -800, bottom: 0, left: 0, right: 500, width: 500, height: 800 });
     f.videos.push(following);
+    overlay.itemID = '456';
     f.window.tokmacFinishLayoutChange('portrait');
     for (let i = 0; i < 5; i++) f.flushTimers();
     assert.equal(f.downloadInfo().url, 'https://cdn.example/following.mp4');
@@ -801,6 +869,26 @@ function startupFixture(source = 'blob:https://www.tiktok.com/current') {
     const signal = (name, target = f.video) => f.events[name]({ target });
     return { ...f, player, signal, actions };
 }
+
+test('trusted page playback input takes precedence over the old layout snapshot', () => {
+    for (const isTrusted of [true, false]) {
+        const f = startupFixture();
+        f.video.readyState = 4;
+        f.video.currentTime = 24;
+        f.window.tokmacBeginLayoutChange('portrait');
+        f.window.tokmacFinishLayoutChange('portrait');
+        f.flushTimers(32);
+
+        f.events.pointerdown(keyEvent('', { target: f.video, isTrusted }));
+        f.video.pause();
+        f.signal('pause');
+        f.video.currentTime = 5;
+        f.signal('seeking');
+        f.flushTimers(80);
+        assert.equal(f.video.paused, isTrusted);
+        assert.equal(f.video.currentTime, isTrusted ? 5 : 24);
+    }
+});
 
 test('a persistent startup stall retries the same player without moving the feed', () => {
     for (const [source, retry] of [
@@ -852,6 +940,28 @@ test('normal buffering, replay and pause never trigger recovery', () => {
     f.signal('pause');
     f.flushTimers(12000);
     assert.deepEqual(f.actions, [], 'a deliberate pause must remain paused');
+    assert.equal(f.advances(), 0);
+});
+
+test('returning to a video gives it a fresh retry without retrying the same viewing twice', () => {
+    const f = startupFixture();
+    f.signal('waiting');
+    f.flushTimers(12000);
+    assert.deepEqual(f.actions, ['pause', 'play']);
+
+    f.player.id = 'xgwrapper-0-456';
+    f.videos[0] = { ...f.video, readyState: 4, currentTime: 10, currentSrc: 'blob:https://www.tiktok.com/other' };
+    f.events.scroll();
+    f.flushTimers(180);
+
+    f.player.id = 'xgwrapper-0-123';
+    const revisited = { ...f.video, currentSrc: 'blob:https://www.tiktok.com/revisited' };
+    f.videos[0] = revisited;
+    f.signal('waiting', revisited);
+    f.flushTimers(12000);
+    f.signal('stalled', revisited);
+    f.flushTimers(12000);
+    assert.deepEqual(f.actions, ['pause', 'play', 'pause', 'play']);
     assert.equal(f.advances(), 0);
 });
 
