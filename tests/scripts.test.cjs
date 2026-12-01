@@ -549,6 +549,21 @@ test('a coalesced page advance retries once if the ad never starts scrolling', (
     }
 });
 
+test('a queued page advance cannot hit a recycled player with a stale ad ID', () => {
+    for (const change of ['source', 'overlay', 'element']) {
+        const f = adFixture();
+        const { overlay } = sharedOverlay(f);
+        f.card.badges = [adBadge(f.card, 'ad-tag')];
+        f.flushTimers();
+        assert.equal(f.clickNext(false).prevented, true);
+        if (change === 'source') f.video.currentSrc = 'blob:https://www.tiktok.com/following-video';
+        if (change === 'overlay') overlay.itemID = '456';
+        if (change === 'element') f.videos[0] = { ...f.video };
+        f.flushTimers(800);
+        assert.equal(f.advances(), 1, change);
+    }
+});
+
 test('playback shortcuts leave page-generated keyboard navigation to the page', () => {
     const f = adFixture();
     const pageKey = keyEvent('ArrowDown', { isTrusted: false });

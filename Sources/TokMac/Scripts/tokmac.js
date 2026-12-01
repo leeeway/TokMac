@@ -522,7 +522,10 @@ div[class*="DivTopNavDownloadLink"] {
                 if (moving !== move || move.scrolled || layoutChange || document.hidden || document.fullscreenElement ||
                     !isForYouFeed() || isTextEntry(document.activeElement)) return;
                 const item = feedItem();
-                if (!item || item.key !== move.key || Math.abs(item.video.getBoundingClientRect().top - move.top) > 2) return;
+                if (!item || item.key !== move.key || item.video !== move.video || playbackSource(item.video) !== move.source ||
+                    Math.abs(item.video.getBoundingClientRect().top - move.top) > 2) return;
+                const overlayID = item.playerID && overlayVideoID(document.querySelector(overlaySelector));
+                if (overlayID && overlayID !== item.playerID) return;
                 move.until = window.performance.now() + advanceTimeout;
                 navigate(1, item.video);
                 schedule();
@@ -572,7 +575,10 @@ div[class*="DivTopNavDownloadLink"] {
                 if (!metadataIsAd) return;
             }
 
-            moving = { key: item.key, automatic: true, top: rect.top, until: window.performance.now() + advanceTimeout };
+            moving = {
+                key: item.key, video: item.video, source: playbackSource(item.video),
+                automatic: true, top: rect.top, until: window.performance.now() + advanceTimeout
+            };
             navigate(1, item.video);
             schedule();
         }
