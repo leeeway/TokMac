@@ -980,6 +980,19 @@ test('returning to a video gives it a fresh retry without retrying the same view
     assert.equal(f.advances(), 0);
 });
 
+test('scrolling through an item without a player also ends the previous viewing', () => {
+    const f = startupFixture();
+    f.signal('waiting');
+    f.flushTimers(12000);
+    f.videos.pop();
+    f.events.scroll();
+    f.flushTimers(180);
+    f.videos.push(f.video);
+    f.signal('waiting');
+    f.flushTimers(12000);
+    assert.deepEqual(f.actions, ['pause', 'play', 'pause', 'play']);
+});
+
 test('startup recovery revalidates the current player, source, post and page', () => {
     for (const change of [
         f => { f.video.isConnected = false; },

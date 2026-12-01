@@ -382,6 +382,12 @@ div[class*="DivTopNavDownloadLink"] {
             pending = null;
         }
 
+        function endViewing() {
+            if (viewing) playedSources.delete(viewing.video);
+            cancel();
+            viewing = null;
+        }
+
         function isCurrentPlayer(video) {
             if (layoutChange || scrollTimer !== null || document.hidden || video?.localName !== 'video' ||
                 !video.isConnected || getActiveVideo() !== video) return false;
@@ -403,8 +409,7 @@ div[class*="DivTopNavDownloadLink"] {
             const sameViewing = viewing && viewing.page === page &&
                 (id && viewing.id ? id === viewing.id : viewing.video === video);
             if (!sameViewing) {
-                if (viewing) playedSources.delete(viewing.video);
-                cancel();
+                endViewing();
                 viewing = { page, id, video, retried: false };
             } else {
                 viewing.video = video;
@@ -452,7 +457,10 @@ div[class*="DivTopNavDownloadLink"] {
             if (scrollTimer !== null) window.clearTimeout(scrollTimer);
             scrollTimer = window.setTimeout(() => {
                 scrollTimer = null;
-                consider(getActiveVideo());
+                if (layoutChange || document.hidden) return;
+                const video = getActiveVideo();
+                if (isCurrentPlayer(video)) consider(video);
+                else endViewing();
             }, 180);
         }, { capture: true, passive: true });
         consider(getActiveVideo());
