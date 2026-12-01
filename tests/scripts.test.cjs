@@ -595,10 +595,10 @@ test('a delayed end-of-ad advance does not advance the next card, which can stil
     }
 });
 
-test('a coalesced page advance retries once if the ad never starts scrolling', () => {
-    for (const moved of [false, true]) {
+for (const settled of ['side-panel', 'snapback', 'next-item']) {
+    test(`a coalesced page advance checks the settled card after ${settled}`, () => {
         const f = adFixture();
-        sharedOverlay(f);
+        const { player, overlay } = sharedOverlay(f);
         f.card.badges = [adBadge(f.card, 'ad-tag')];
         f.flushTimers();
         assert.equal(f.clickNext(false).prevented, true);
@@ -606,16 +606,78 @@ test('a coalesced page advance retries once if the ad never starts scrolling', (
         f.flushTimers(799);
         assert.equal(f.advances(), 1);
         const originalRect = f.video.getBoundingClientRect;
-        if (moved) {
+        if (settled !== 'side-panel') {
             f.video.getBoundingClientRect = () => ({ ...originalRect(), top: -30, bottom: 770 });
         }
-        f.events.scroll({ target: { id: moved ? 'feed-scroll' : 'side-panel-scroll' } });
+        f.events.scroll({ target: { id: settled === 'side-panel' ? 'side-panel-scroll' : 'feed-scroll' } });
         f.video.getBoundingClientRect = originalRect;
+        if (settled === 'next-item') {
+            player.id = 'xgwrapper-0-456';
+            overlay.itemID = '456';
+            f.card.badges = [];
+        }
         f.flushTimers(1);
-        assert.equal(f.advances(), moved ? 1 : 2);
+        assert.equal(f.advances(), 1, 'the retry waits for the scroll to settle');
+        f.flushTimers(180);
+        const expected = settled === 'next-item' ? 1 : 2;
+        assert.equal(f.advances(), expected, settled);
         f.flushTimers(800);
-        assert.equal(f.advances(), moved ? 1 : 2, 'a buffered page advance can only be replayed once');
+        assert.equal(f.advances(), expected, 'a buffered page advance can only be replayed once');
+    });
+}
+
+test('an ad leaving the viewport can end after the next regular card is already settled', () => {
+    for (const viaKey of [false, true]) {
+        const f = adFixture();
+        const { overlay } = sharedOverlay(f);
+        f.card.badges = [adBadge(f.card, 'ad-tag')];
+        f.flushTimers();
+        assert.equal(f.advances(), 1);
+
+        const normalCard = { querySelectorAll: () => [] };
+        const normal = {
+            ...f.video, paused: false, currentSrc: 'https://cdn.example/normal.mp4',
+            closest: selector => selector === '[data-e2e="feed-video"]' ? normalCard :
+                selector === '[id^="xgwrapper-"]' ? { id: 'xgwrapper-0-456' } : null
+        };
+        f.video.getBoundingClientRect = () => ({ top: -650, bottom: 150, left: 0, right: 500, width: 500, height: 800 });
+        f.videos.push(normal);
+        overlay.itemID = '456';
+        f.events.scroll();
+        f.flushTimers(180);
+
+        const pageAdvance = () => {
+            if (!viaKey) return f.clickNext(false);
+            const event = keyEvent('ArrowDown', { isTrusted: false });
+            f.events.keydown(event);
+            return event;
+        };
+        f.video.ended = true;
+        f.events.ended({ target: f.video });
+        assert.equal(pageAdvance().prevented, true);
+        assert.equal(f.advances(), 1);
+        normal.ended = true;
+        f.events.ended({ target: normal });
+        assert.equal(pageAdvance().prevented, undefined, 'the regular card can still advance from its own end');
     }
+});
+
+test('a pending ad retry waits through a layout change and resumes once for the same ad', () => {
+    const f = adFixture();
+    sharedOverlay(f);
+    f.card.badges = [adBadge(f.card, 'ad-tag')];
+    f.flushTimers();
+    assert.equal(f.clickNext(false).prevented, true);
+    f.flushTimers(700);
+    f.window.tokmacBeginLayoutChange('portrait');
+    f.window.tokmacFinishLayoutChange('portrait');
+    f.flushTimers(100);
+    assert.equal(f.advances(), 1);
+    for (let i = 0; i < 4; i++) f.flushTimers(180);
+    assert.equal(f.advances(), 2);
+    f.events.mutation();
+    f.flushTimers(1000);
+    assert.equal(f.advances(), 2);
 });
 
 test('a queued page advance cannot hit a recycled player with a stale ad ID', () => {
@@ -629,6 +691,7 @@ test('a queued page advance cannot hit a recycled player with a stale ad ID', ()
         if (change === 'overlay') overlay.itemID = '456';
         if (change === 'element') f.videos[0] = { ...f.video };
         f.flushTimers(800);
+        f.flushTimers(180);
         assert.equal(f.advances(), 1, change);
     }
 });
@@ -901,6 +964,45 @@ test('a download started after layout still selects the paused centered post ove
 
     f.videos.shift();
     assert.equal(download('only-edge-preview'), null, 'an off-center preview is not a download candidate');
+});
+
+test('a new download after layout waits when the post ID updates before its playback source', () => {
+    for (const remounted of [false, true]) {
+        const f = adFixture();
+        const { player, overlay } = sharedOverlay(f);
+        const download = (reuse = false) => f.window.tokmacGetVideoDownloadInfo('request', reuse);
+        f.window.tokmacBeginLayoutChange('desktop');
+        f.window.tokmacFinishLayoutChange('desktop');
+        for (let i = 0; i < 4; i++) f.flushTimers();
+
+        player.id = 'xgwrapper-0-456';
+        overlay.itemID = '456';
+        const current = remounted ? { ...f.video } : f.video;
+        f.videos[0] = current;
+        assert.equal(download().waiting, true);
+        assert.equal(download(true).waiting, true, 'the old URL must not be saved for the new item');
+        current.currentSrc = 'blob:https://www.tiktok.com/456';
+        assert.equal(download(true).url, current.currentSrc);
+        current.currentSrc = 'blob:https://www.tiktok.com/other';
+        assert.equal(download(true), null, 'the request binds to the verified new source only once');
+    }
+});
+
+test('a temporarily missing post ID cannot claim a previously owned playback source', () => {
+    const f = adFixture();
+    const { player, overlay } = sharedOverlay(f);
+    const download = (reuse = false) => f.window.tokmacGetVideoDownloadInfo('request', reuse);
+    f.window.tokmacBeginLayoutChange('desktop');
+    f.window.tokmacFinishLayoutChange('desktop');
+    for (let i = 0; i < 4; i++) f.flushTimers();
+    player.id = 'xgwrapper-loading';
+    overlay.itemID = null;
+    assert.equal(download().waiting, true);
+    player.id = 'xgwrapper-0-456';
+    overlay.itemID = '456';
+    assert.equal(download(true).waiting, true);
+    f.video.currentSrc = 'blob:https://www.tiktok.com/456';
+    assert.equal(download(true), null, 'an ambiguous request must not follow the next item');
 });
 
 test('a mismatched overlay blocks save confirmation when the player changes source during layout', () => {

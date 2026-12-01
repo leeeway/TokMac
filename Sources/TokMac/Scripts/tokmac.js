@@ -261,6 +261,7 @@ div[class*="DivTopNavDownloadLink"] {
 
     let layoutChange = null;
     let downloadSelection = null;
+    const playbackSourceOwners = new Map();
 
     function playbackVideoID(video) {
         return feedItem(video)?.id || videoID(activeVideoLink(video, videoCard(video)));
@@ -274,11 +275,26 @@ div[class*="DivTopNavDownloadLink"] {
         return overlay?.querySelector(`[${overlayIDAttribute}]`)?.getAttribute(overlayIDAttribute);
     }
 
+    function hasConflictingVideoID(video, id, item = feedItem(video)) {
+        const linkID = videoID(activeVideoLink(video, item?.card || videoCard(video)));
+        const overlayID = item?.playerID && getActiveVideo(isVideoFeed()) === video &&
+            overlayVideoID(document.querySelector(overlaySelector));
+        return (linkID && linkID !== id) || (overlayID && overlayID !== id);
+    }
+
+    function rememberPlaybackSource(video, id, source) {
+        if (!id || !source || playbackSourceOwners.has(source) || hasConflictingVideoID(video, id)) return;
+        // Keep enough history to detect a recycled source without growing for the whole feed session.
+        if (playbackSourceOwners.size >= 128) playbackSourceOwners.delete(playbackSourceOwners.keys().next().value);
+        playbackSourceOwners.set(source, id);
+    }
+
     function playbackAnchor(video) {
-        return video && {
-            video, id: playbackVideoID(video), source: playbackSource(video),
-            time: video.currentTime, paused: video.paused
-        };
+        if (!video) return null;
+        const id = playbackVideoID(video);
+        const source = playbackSource(video);
+        rememberPlaybackSource(video, id, source);
+        return { video, id, source, time: video.currentTime, paused: video.paused };
     }
 
     function findAnchoredVideo(anchor) {
@@ -476,6 +492,7 @@ div[class*="DivTopNavDownloadLink"] {
         const advanceTimeout = 800;
         const endedAdvanceTimeout = 3 * advanceTimeout;
         const badgeOwners = new WeakMap();
+        const adDepartures = new WeakMap();
         let moving = null;
         let endedAdvance = null;
         let issuingNavigation = false;
@@ -534,30 +551,21 @@ div[class*="DivTopNavDownloadLink"] {
         function rememberAdvance(item, kind) {
             return {
                 kind, key: item.key, video: item.video, source: playbackSource(item.video),
-                page: window.location.href, top: item.video.getBoundingClientRect().top,
+                page: window.location.href,
                 until: window.performance.now() + advanceTimeout
             };
         }
 
         function stillOnOrigin(move, item) {
             if (!item || item.key !== move.key || item.video !== move.video || playbackSource(item.video) !== move.source ||
-                move.page !== window.location.href || move.scrolled ||
-                Math.abs(item.video.getBoundingClientRect().top - move.top) > 2) return false;
+                move.page !== window.location.href) return false;
             const overlayID = item.playerID && overlayVideoID(document.querySelector(overlaySelector));
             return !overlayID || overlayID === item.playerID;
         }
 
-        function retryPageAdvance(move) {
-            if (move.retryQueued) return;
-            move.retryQueued = true;
+        function checkAfterAdvance(move) {
             window.setTimeout(() => {
-                if (moving !== move || layoutChange || document.hidden || document.fullscreenElement ||
-                    !isForYouFeed() || document.designMode === 'on' || isTextEntry(document.activeElement)) return;
-                const item = feedItem();
-                if (!stillOnOrigin(move, item) || item.video.webkitDisplayingFullscreen) return;
-                move.until = window.performance.now() + advanceTimeout;
-                navigate(1, item.video);
-                schedule();
+                if (moving === move) schedule();
             }, Math.max(0, move.until - window.performance.now()));
         }
 
@@ -569,7 +577,10 @@ div[class*="DivTopNavDownloadLink"] {
             if (!item) return true;
             if (moving?.key === item.key && now < moving.until) {
                 if (moving.kind === 'ad') {
-                    if (pageAdvance) retryPageAdvance(moving);
+                    if (pageAdvance && !moving.retryRequested && !moving.retried) {
+                        moving.retryRequested = true;
+                        checkAfterAdvance(moving);
+                    }
                     return false;
                 }
                 // The page's keyboard handler can invoke its own next button synchronously.
@@ -577,10 +588,7 @@ div[class*="DivTopNavDownloadLink"] {
             }
             hasCurrentAd(item);
             moving = pageAdvance ? rememberAdvance(item, 'page') : { key: item.key, kind: 'manual' };
-            if (pageAdvance) {
-                const move = moving;
-                window.setTimeout(() => { if (moving === move) schedule(); }, advanceTimeout);
-            }
+            if (pageAdvance) checkAfterAdvance(moving);
             postpone();
             return true;
         }
@@ -601,9 +609,10 @@ div[class*="DivTopNavDownloadLink"] {
             const center = window.innerHeight / 2;
             if (rect.top > center || rect.bottom < center) return;
             const markedAd = hasCurrentAd(item);
-            const retryPage = moving?.key === item.key && moving.kind === 'page';
-            if (moving?.key === item.key) {
-                if (!retryPage || window.performance.now() < moving.until || !stillOnOrigin(moving, item)) return;
+            const retrying = moving?.key === item.key;
+            if (retrying) {
+                if (!(moving.kind === 'page' || moving.retryRequested) || moving.retried ||
+                    window.performance.now() < moving.until || !stillOnOrigin(moving, item)) return;
             } else {
                 moving = null;
             }
@@ -620,7 +629,8 @@ div[class*="DivTopNavDownloadLink"] {
             }
 
             moving = rememberAdvance(item, 'ad');
-            moving.retryQueued = retryPage;
+            moving.retried = retrying;
+            adDepartures.set(item.video, moving);
             if (endedAdvance?.key === item.key && endedAdvance.page === moving.page &&
                 endedAdvance.source === moving.source) endedAdvance.adSkip = true;
             navigate(1, item.video);
@@ -628,11 +638,7 @@ div[class*="DivTopNavDownloadLink"] {
         }
 
         // Wait for scrolling to settle before using the active player.
-        document.addEventListener('scroll', () => {
-            if (moving?.video && !moving.scrolled &&
-                Math.abs(moving.video.getBoundingClientRect().top - moving.top) > 2) moving.scrolled = true;
-            postpone();
-        }, { capture: true, passive: true });
+        document.addEventListener('scroll', postpone, { capture: true, passive: true });
         function onFeedGesture(event) {
             if (!isForYouFeed() || !event.target?.closest?.(feedCardSelector)) return;
             const now = window.performance.now();
@@ -660,12 +666,19 @@ div[class*="DivTopNavDownloadLink"] {
         window.addEventListener('ended', event => {
             if (event.target?.localName !== 'video' || !event.target.ended || !isForYouFeed()) return;
             const item = feedItem(event.target);
-            if (!item || (feedItem()?.video !== item.video && moving?.video !== item.video)) return;
+            if (!item) return;
+            const current = feedItem();
+            const source = playbackSource(item.video);
+            const departure = adDepartures.get(item.video);
+            const now = window.performance.now();
+            const adSkip = departure?.key === item.key && departure.source === source &&
+                departure.page === window.location.href && now < departure.until + endedAdvanceTimeout;
+            if (current?.video !== item.video && !adSkip) return;
+            if (current?.video !== item.video && current?.video.ended && endedAdvance?.key === current.key) return;
             // A page callback can arrive after the next card has already taken over the shared button.
             endedAdvance = {
-                key: item.key, source: playbackSource(item.video), page: window.location.href,
-                adSkip: moving?.kind === 'ad' && moving.video === item.video && moving.key === item.key,
-                until: window.performance.now() + endedAdvanceTimeout
+                key: item.key, source, page: window.location.href, adSkip,
+                until: now + endedAdvanceTimeout
             };
         }, true);
         document.addEventListener('playing', schedule, true);
@@ -779,15 +792,16 @@ div[class*="DivTopNavDownloadLink"] {
         const { id, source } = anchor;
         const card = videoCard(video);
         const item = feedItem(video);
-        const linkID = videoID(activeVideoLink(video, item?.card || card));
-        const overlayID = item?.playerID && getActiveVideo(isVideoFeed()) === video &&
-            overlayVideoID(document.querySelector(overlaySelector));
-        if (id && ((linkID && linkID !== id) || (overlayID && overlayID !== id))) return { waiting: true };
+        if (id && hasConflictingVideoID(video, id, item)) return { waiting: true };
         const metadata = matchingMetadata(id);
         // A reused player can expose the next source while its post ID still describes the old video.
         // Only accept a changed source if metadata identifies the media for the original post.
         const currentSource = playbackSource(video);
-        const src = source === currentSource ? currentSource : null;
+        const owner = playbackSourceOwners.get(currentSource);
+        if (!id && owner && playbackVideoID(video) !== owner) return { waiting: true };
+        const otherOwner = id && owner && owner !== id;
+        const expectedSource = anchor.waitingForSource ? currentSource !== source : currentSource === source;
+        const src = !otherOwner && expectedSource ? currentSource : null;
         let url = httpURL(src);
         if (!url && metadata) {
             url = httpURL(metadata.video.downloadAddr) || httpURL(metadata.video.playAddr);
@@ -797,7 +811,15 @@ div[class*="DivTopNavDownloadLink"] {
                 if (new URL(src).origin === window.location.origin) url = src;
             } catch (_) {}
         }
-        if (!url) return null;
+        if (!url) {
+            if (otherOwner || anchor.waitingForSource) return { waiting: true };
+            return null;
+        }
+        if (src) {
+            rememberPlaybackSource(video, id, src);
+            anchor.source = src;
+            anchor.waitingForSource = false;
+        }
         const authorEl = card?.querySelector('[data-e2e="video-author-uniqueid"], [data-e2e="user-title"]');
         return {
             url,
@@ -810,8 +832,12 @@ div[class*="DivTopNavDownloadLink"] {
         if (!token) return null;
         if (!reuse && downloadSelection?.token !== token) {
             const video = layoutChange ? null : getActiveVideo(isVideoFeed());
-            const anchor = layoutChange ? layoutChange.anchor :
+            const original = layoutChange ? layoutChange.anchor :
                 feedNavigation.isLeavingAd(video) ? null : playbackAnchor(video);
+            const owner = playbackSourceOwners.get(original?.source);
+            const anchor = original && {
+                ...original, waitingForSource: !!(original.id && owner && owner !== original.id)
+            };
             downloadSelection = { token, url: window.location.href, anchor };
         }
         const selection = downloadSelection;
@@ -836,6 +862,10 @@ div[class*="DivTopNavDownloadLink"] {
 
     const feedNavigation = watchForFeedAds();
     const playbackRecovery = watchForPlaybackStalls();
+    document.addEventListener('playing', event => {
+        const video = event.target;
+        if (video?.localName === 'video') rememberPlaybackSource(video, playbackVideoID(video), playbackSource(video));
+    }, true);
     window.tokmacNextVideo = () => feedNavigation.navigateManually(1);
     window.tokmacPrevVideo = () => feedNavigation.navigateManually(-1);
 })();
