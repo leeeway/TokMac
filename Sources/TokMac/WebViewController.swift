@@ -22,8 +22,9 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
     private var downloadTimeoutCheck: DispatchWorkItem?
     private var isCommittingDownload = false
     private var lastProcessRecovery: TimeInterval?
-    private var startupFeed = StartupFeedLoad<WKNavigation>()
-    private var startupCheck: DispatchWorkItem?
+    private lazy var startupFeed = StartupFeedLoad(webView: webView) { [weak self] in
+        self?.showNotification(title: "首页推荐加载失败", body: "检查网络后按 Cmd+R 重新加载")
+    }
     private var pendingWatchLaterDetails: (WKNavigation, SavedVideo, (WatchLaterDetails) -> Void)?
     private var pendingLayoutChange: UUID?
 
@@ -53,7 +54,7 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        loadStartupFeed()
+        startupFeed.start()
     }
 
     private func setupWebView() {
@@ -127,76 +128,20 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
         }
     }
 
-    private func loadStartupFeed(_ attempt: StartupFeedLoad<WKNavigation>.Attempt = .initial) {
-        guard let navigation = webView.load(attempt.request) else {
-            recoverStartupFeed(from: attempt)
-            return
-        }
-        startupFeed.track(navigation, as: attempt)
-        scheduleStartupCheck(for: navigation, after: 30)
-    }
-
-    private func scheduleStartupCheck(for navigation: WKNavigation, after delay: TimeInterval) {
-        startupCheck?.cancel()
-        let check = DispatchWorkItem { [weak self] in
-            self?.checkStartupPage(for: navigation)
-        }
-        startupCheck = check
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: check)
-    }
-
-    private func checkStartupPage(for navigation: WKNavigation) {
-        guard startupFeed.navigation === navigation else { return }
-        // WebKit may stall without finishing navigation or responding to JavaScript.
-        let timeout = DispatchWorkItem { [weak self] in self?.failStartupFeed(navigation) }
-        startupCheck = timeout
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: timeout)
-        webView.evaluateJavaScript(StartupFeedLoad<WKNavigation>.hasPageContentScript) { [weak self] result, _ in
-            guard let self, startupFeed.navigation === navigation else { return }
-            if result as? Bool == true {
-                cancelStartupFeed()
-            } else {
-                failStartupFeed(navigation)
-            }
-        }
-    }
-
-    private func cancelStartupFeed() {
-        startupFeed.cancel()
-        startupCheck?.cancel()
-        startupCheck = nil
-    }
-
-    private func failStartupFeed(_ navigation: WKNavigation) {
-        guard let attempt = startupFeed.take(navigation) else { return }
-        startupCheck?.cancel()
-        startupCheck = nil
-        recoverStartupFeed(from: attempt)
-    }
-
-    private func recoverStartupFeed(from attempt: StartupFeedLoad<WKNavigation>.Attempt) {
-        switch attempt {
-        case .initial:
-            loadStartupFeed(.retry)
-        case .retry:
-            showNotification(title: "首页推荐加载失败", body: "检查网络后按 Cmd+R 重新加载")
-        }
-    }
-
     func loadForYou() {
-        cancelStartupFeed()
-        webView.load(StartupFeedLoad<WKNavigation>.Attempt.initial.request)
+        startupFeed.cancel()
+        webView.load(URLRequest(url: StartupFeedLoad.url, timeoutInterval: StartupFeedLoad.requestTimeout))
     }
 
     func loadFollowing() {
-        cancelStartupFeed()
+        startupFeed.cancel()
         if let url = URL(string: "https://www.tiktok.com/following") {
             webView.load(URLRequest(url: url))
         }
     }
 
     func loadExplore() {
-        cancelStartupFeed()
+        startupFeed.cancel()
         if let url = URL(string: "https://www.tiktok.com/explore") {
             webView.load(URLRequest(url: url))
         }
@@ -304,7 +249,7 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
     }
 
     func openSavedVideo(_ video: SavedVideo, onDetails: @escaping (WatchLaterDetails) -> Void) {
-        cancelStartupFeed()
+        startupFeed.cancel()
         pendingWatchLaterDetails = nil
         if let navigation = webView.load(URLRequest(url: video.url)), video.needsDetails {
             pendingWatchLaterDetails = (navigation, video, onDetails)
@@ -312,20 +257,20 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
     }
 
     func reloadPage() {
-        cancelStartupFeed()
-        if webView.reload() == nil { loadStartupFeed() }
+        startupFeed.cancel()
+        if webView.reload() == nil { startupFeed.start() }
     }
 
     func goBack() {
         if webView.canGoBack {
-            cancelStartupFeed()
+            startupFeed.cancel()
             webView.goBack()
         }
     }
 
     func goForward() {
         if webView.canGoForward {
-            cancelStartupFeed()
+            startupFeed.cancel()
             webView.goForward()
         }
     }
@@ -539,9 +484,8 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
             showDownloadHUD().showError(message: "网页进程已退出，视频下载已取消")
         }
         let now = ProcessInfo.processInfo.systemUptime
-        if let navigation = startupFeed.navigation {
+        if startupFeed.processTerminated() {
             lastProcessRecovery = now
-            failStartupFeed(navigation)
             return
         }
         if let previous = lastProcessRecovery, now - previous < 30 {
@@ -551,22 +495,17 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
             return
         }
         lastProcessRecovery = now
-        if webView.reload() == nil { loadStartupFeed() }
+        if webView.reload() == nil { startupFeed.start() }
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-        if let startupNavigation = startupFeed.navigation, startupNavigation !== navigation {
-            cancelStartupFeed()
-        }
+        startupFeed.navigationStarted(navigation)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         updateCleanModeState()
         updateAutoNextState()
-        if let navigation, startupFeed.navigation === navigation {
-            // A successful HTML response can still leave an empty feed while the site's scripts load.
-            scheduleStartupCheck(for: navigation, after: 12)
-        }
+        startupFeed.navigationFinished(navigation)
         guard let (pending, video, onDetails) = pendingWatchLaterDetails, pending === navigation else { return }
         pendingWatchLaterDetails = nil
         watchLaterDetails(for: video) { details in
@@ -585,12 +524,7 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
 
     private func handleNavigationFailure(_ navigation: WKNavigation?, error: Error) {
         if pendingWatchLaterDetails?.0 === navigation { pendingWatchLaterDetails = nil }
-        guard let navigation, startupFeed.navigation === navigation else { return }
-        if (error as? URLError)?.code == .cancelled {
-            cancelStartupFeed()
-        } else {
-            failStartupFeed(navigation)
-        }
+        startupFeed.navigationFailed(navigation, error: error)
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, preferences: WKWebpagePreferences, decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void) {
@@ -602,11 +536,11 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
-        if navigationResponse.isForMainFrame, let navigation = startupFeed.navigation,
+        if navigationResponse.isForMainFrame,
            let response = navigationResponse.response as? HTTPURLResponse,
-           DownloadFile.isTrustedPage(response.url), (500..<600).contains(response.statusCode) {
+           DownloadFile.isTrustedPage(response.url), (500..<600).contains(response.statusCode),
+           startupFeed.receivedServerError() {
             decisionHandler(.allow)
-            DispatchQueue.main.async { [weak self] in self?.failStartupFeed(navigation) }
             return
         }
         if navigationResponse.canShowMIMEType {
@@ -733,7 +667,6 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
     }
 
     deinit {
-        startupCheck?.cancel()
         webView.removeObserver(self, forKeyPath: #keyPath(WKWebView.estimatedProgress))
     }
 }
