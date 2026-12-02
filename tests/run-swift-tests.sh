@@ -5,7 +5,8 @@ TEST_DIR="$(mktemp -d)"
 trap 'rm -rf "$TEST_DIR"' EXIT
 MODULE_CACHE="${TMPDIR:-/tmp}/tokmac-test-module-cache"
 swiftc -module-cache-path "$MODULE_CACHE" \
-    Sources/TokMacCore/*.swift tests/DownloadFileTests.swift -o "$TEST_DIR/download-tests"
+    Sources/TokMacCore/*.swift Sources/TokMac/StartupFeedLoad.swift \
+    tests/DownloadFileTests.swift -o "$TEST_DIR/download-tests"
 "$TEST_DIR/download-tests"
 if [[ "${1:-}" == "--webkit" ]]; then
     swiftc -module-cache-path "$MODULE_CACHE" \

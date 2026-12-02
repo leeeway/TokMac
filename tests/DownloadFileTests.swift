@@ -15,7 +15,8 @@ struct DownloadFileTests {
         try tests.testFormatCorrectionDoesNotOverwriteUnselectedFiles()
         tests.testDownloadTimeoutOnlyExtendsForReceivedBytes()
         try tests.testWatchLaterPersistenceAndValidation()
-        print("Swift download and watch-later checks passed.")
+        tests.testStartupFeedTracksOnlyTheCurrentAttempt()
+        print("Swift download, watch-later and startup feed checks passed.")
     }
 
     private func fixture(_ name: String) throws -> Data {
@@ -23,6 +24,34 @@ struct DownloadFileTests {
     }
 
     private let page = URL(string: "https://www.tiktok.com/foryou")!
+
+    func testStartupFeedTracksOnlyTheCurrentAttempt() {
+        var feed = StartupFeedLoad<NSObject>()
+        let initial = NSObject()
+        let retry = NSObject()
+        let other = NSObject()
+
+        feed.track(initial, as: .initial)
+        checkEqual(feed.take(other), nil)
+        checkTrue(feed.navigation === initial)
+        guard let failed = feed.take(initial) else { preconditionFailure("Expected the initial attempt") }
+        checkEqual(failed, .initial)
+        checkEqual(failed.request.url, page)
+        checkEqual(failed.request.cachePolicy, .useProtocolCachePolicy)
+        checkEqual(feed.take(initial), nil)
+
+        feed.track(retry, as: .retry)
+        checkEqual(feed.take(initial), nil)
+        guard let failedRetry = feed.take(retry) else { preconditionFailure("Expected the retry attempt") }
+        checkEqual(failedRetry, .retry)
+        checkEqual(failedRetry.request.url, page)
+        checkEqual(failedRetry.request.cachePolicy, .reloadIgnoringLocalCacheData)
+        checkEqual(feed.take(retry), nil)
+
+        feed.track(initial, as: .initial)
+        feed.cancel()
+        checkEqual(feed.take(initial), nil)
+    }
 
     func testDownloadTimeoutOnlyExtendsForReceivedBytes() {
         var timeout = DownloadTimeout()
