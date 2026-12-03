@@ -22,8 +22,9 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
     private var downloadTimeoutCheck: DispatchWorkItem?
     private var isCommittingDownload = false
     private var lastProcessRecovery: TimeInterval?
+    private var startupStatusView: NSStackView?
     private lazy var startupFeed = StartupFeedLoad(webView: webView) { [weak self] in
-        self?.showNotification(title: "首页推荐加载失败", body: "检查网络后按 Cmd+R 重新加载")
+        self?.showStartupStatus($0)
     }
     private var pendingWatchLaterDetails: (WKNavigation, SavedVideo, (WatchLaterDetails) -> Void)?
     private var pendingLayoutChange: UUID?
@@ -257,8 +258,37 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
     }
 
     func reloadPage() {
-        startupFeed.cancel()
-        if webView.reload() == nil { startupFeed.start() }
+        if startupFeed.isManagingStartup || webView.reload() == nil { startupFeed.start() }
+    }
+
+    @objc private func reloadStartupFeed() {
+        startupFeed.start()
+    }
+
+    private func showStartupStatus(_ status: StartupFeedLoad.Status?) {
+        startupStatusView?.removeFromSuperview()
+        startupStatusView = nil
+        guard let status else { return }
+
+        let message = status == .stalled ? "首页推荐长时间没有加载进展，可继续等待或重新加载。" : "首页推荐加载失败，请检查网络。"
+        let label = NSTextField(wrappingLabelWithString: message)
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let retry = NSButton(title: "重新加载", target: self, action: #selector(reloadStartupFeed))
+        let banner = NSStackView(views: [label, retry])
+        banner.alignment = .centerY
+        banner.spacing = 10
+        banner.edgeInsets = NSEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
+        banner.wantsLayer = true
+        banner.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+        banner.layer?.cornerRadius = 8
+        banner.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(banner)
+        NSLayoutConstraint.activate([
+            banner.topAnchor.constraint(equalTo: progressIndicator.bottomAnchor, constant: 8),
+            banner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            banner.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, constant: -24),
+        ])
+        startupStatusView = banner
     }
 
     func goBack() {

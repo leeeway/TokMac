@@ -7,23 +7,32 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
     enum Scenario: String, CaseIterable {
         case retryNetworkError, retryEmptyPage, stopAfterRetry, keepVisiblePage, keepPageWithSlowProbe, followUserNavigation
         case finishSlowPage, stopAfterTwoBlankPages
+        case stalledThenResumed, waitForFetchBody, waitForXHR, retryAfterSlowBlankProbe, stopAfterWebProcessExit
 
         var expectedRequests: Int {
             switch self {
-            case .retryNetworkError, .retryEmptyPage, .stopAfterRetry, .stopAfterTwoBlankPages: return 2
-            case .keepVisiblePage, .keepPageWithSlowProbe, .followUserNavigation, .finishSlowPage: return 1
+            case .retryNetworkError, .retryEmptyPage, .stopAfterRetry, .stopAfterTwoBlankPages,
+                 .retryAfterSlowBlankProbe, .stopAfterWebProcessExit:
+                return 2
+            default:
+                return 1
             }
         }
+
+        var usesHTTP: Bool { self == .waitForFetchBody || self == .waitForXHR }
+        var expectsFailure: Bool { self == .stopAfterRetry || self == .stopAfterTwoBlankPages || self == .stopAfterWebProcessExit }
     }
 
     private let scenario: Scenario
     private let onSuccess: () -> Void
-    private let url = URL(string: "tokmac-test://fixture/foryou")!
+    private let url: URL
     private var requests = 0
     private var failures = 0
     private var verificationScheduled = false
     private var slowTask: WKURLSchemeTask?
     private var slowPageCommitted = false
+    private var sawStalled = false
+    private var status: StartupFeedLoad.Status?
 
     private lazy var webView: WKWebView = {
         let configuration = WKWebViewConfiguration()
@@ -34,15 +43,34 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
         return webView
     }()
 
-    private lazy var feed = StartupFeedLoad(webView: webView, url: url, contentGracePeriod: 0.2) { [weak self] in
-        guard let self else { return }
+    private lazy var feed = StartupFeedLoad(
+        webView: webView, url: url, contentGracePeriod: 0.2,
+        idleTimeout: scenario == .stalledThenResumed ? 0.4 : 30,
+        probeTimeout: scenario == .retryAfterSlowBlankProbe ? 0.15 : 3,
+        probeInterval: 0.15
+    ) { [weak self] status in
+        self?.updateStatus(status)
+    }
+
+    private func updateStatus(_ status: StartupFeedLoad.Status?) {
+        self.status = status
+        if status == .stalled { sawStalled = true }
+        guard status == .failed else { return }
         failures += 1
+        if scenario == .stopAfterTwoBlankPages || scenario == .stopAfterWebProcessExit {
+            guard feed.processTerminated(), feed.processTerminated() else {
+                fail("Late process exit escaped the exhausted startup's retry limit")
+            }
+        }
         verify(after: 0.6)
     }
 
-    init(scenario: Scenario, onSuccess: @escaping () -> Void) {
+    init(scenario: Scenario, port: String, onSuccess: @escaping () -> Void) {
         self.scenario = scenario
         self.onSuccess = onSuccess
+        self.url = URL(string: scenario.usesHTTP
+            ? "http://127.0.0.1:\(port)/foryou?test=\(scenario.rawValue)"
+            : "tokmac-test://fixture/foryou")!
     }
 
     func start() { feed.start() }
@@ -58,7 +86,7 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
             }
         }
         let blank = scenario == .stopAfterTwoBlankPages || (url.path == "/foryou" && requests == 1 &&
-            (scenario == .retryEmptyPage || scenario == .followUserNavigation))
+            (scenario == .retryEmptyPage || scenario == .followUserNavigation || scenario == .retryAfterSlowBlankProbe))
         let html: String
         if blank {
             html = "<div id='feed'></div>"
@@ -68,14 +96,24 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
                 <script>Object.defineProperty(document, 'body', {get() { throw new Error('page override'); }});</script>
                 """
         }
-        if scenario == .finishSlowPage {
+        if scenario == .finishSlowPage || scenario == .stalledThenResumed {
             slowTask = task
             let header = Data("<!doctype html><html><head>".utf8)
             let body = Data("</head><body>\(html)</body></html>".utf8)
             task.didReceive(URLResponse(url: url, mimeType: "text/html", expectedContentLength: -1,
                                         textEncodingName: "utf-8"))
             task.didReceive(header)
-            sendSlowPage(to: task, remainingChunks: 5, body: body)
+            if scenario == .finishSlowPage {
+                sendSlowPage(to: task, remainingChunks: 5, body: body)
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak self] in
+                    guard let self, slowTask === task else { return }
+                    guard status == .stalled else { fail("Expected a persistent stall hint before the response resumes") }
+                    slowTask = nil
+                    task.didReceive(body)
+                    task.didFinish()
+                }
+            }
             return
         }
         let data = Data("<!doctype html><html><body>\(html)</body></html>".utf8)
@@ -107,6 +145,10 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         feed.navigationStarted(navigation)
+        if scenario.usesHTTP {
+            requests += 1
+            if requests > scenario.expectedRequests { fail("Unexpected request while data was loading") }
+        }
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
@@ -121,8 +163,26 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
             // Keep the committed page's renderer busy past the probe deadline.
             webView.evaluateJavaScript("const until = performance.now() + 3900; while (performance.now() < until) {}")
             verify(after: 5)
-        } else if requests == scenario.expectedRequests {
+        } else if scenario == .retryAfterSlowBlankProbe && requests == 1 {
+            webView.evaluateJavaScript("const until = performance.now() + 900; while (performance.now() < until) {}")
+        } else if scenario == .stopAfterWebProcessExit {
+            let error = WKError(.webContentProcessTerminated)
+            feed.navigationFailed(navigation, error: error)
+            guard feed.processTerminated() else { fail("Startup process exit escaped its retry limit") }
+        } else if scenario.usesHTTP {
+            verifyDelayedContent()
+        } else if requests == scenario.expectedRequests && !scenario.expectsFailure {
             verify(after: 0.6)
+        }
+    }
+
+    private func verifyDelayedContent() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { [weak self] in
+            guard let self else { return }
+            webView.evaluateJavaScript("document.querySelector('video') !== null") { result, _ in
+                guard result as? Bool == true else { self.fail("Delayed recommendation content did not render") }
+                self.verify(after: 0)
+            }
         }
     }
 
@@ -138,12 +198,15 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
         guard !verificationScheduled else { return }
         verificationScheduled = true
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [self] in
-            let expectedFailures = scenario == .stopAfterRetry || scenario == .stopAfterTwoBlankPages ? 1 : 0
+            let expectedFailures = scenario.expectsFailure ? 1 : 0
             guard requests == scenario.expectedRequests, failures == expectedFailures else {
                 fail("Received \(requests) requests and \(failures) terminal errors")
             }
             if scenario == .followUserNavigation, webView.url?.path != "/following" {
                 fail("Startup retry replaced the user's navigation")
+            }
+            if scenario == .stalledThenResumed, !sawStalled || status != nil {
+                fail("Stall hint did not clear after the original request resumed")
             }
             print("Startup WebKit check passed: \(scenario.rawValue)")
             onSuccess()
@@ -163,7 +226,7 @@ struct StartupFeedSmoke {
         app.setActivationPolicy(.prohibited)
         var remaining = StartupFeedProbe.Scenario.allCases.count
         let probes = StartupFeedProbe.Scenario.allCases.map { scenario in
-            StartupFeedProbe(scenario: scenario) {
+            StartupFeedProbe(scenario: scenario, port: CommandLine.arguments[1]) {
                 remaining -= 1
                 if remaining == 0 { exit(0) }
             }
