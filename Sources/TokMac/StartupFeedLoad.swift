@@ -20,6 +20,9 @@ final class StartupFeedLoad {
         let isRetry: Bool
         var progress = 0.0
         var requestActivity = 0
+        var requestProgress = 0
+        var documentCommitted = false
+        var documentFinished = false
         var waitingForRequests = false
         var didRetryProbe = false
     }
@@ -82,12 +85,18 @@ final class StartupFeedLoad {
 
     func navigationFinished(_ navigation: WKNavigation?) {
         guard let navigation, attempt?.navigation === navigation else { return }
+        attempt?.documentFinished = true
         recordProgress()
         scheduleProbe(for: navigation, after: contentGracePeriod)
     }
 
-    func navigationFailed(_ navigation: WKNavigation?, error: Error) {
+    func navigationCommitted(_ navigation: WKNavigation?) {
         guard let navigation, attempt?.navigation === navigation else { return }
+        attempt?.documentCommitted = true
+    }
+
+    func navigationFailed(_ navigation: WKNavigation?, error: Error) {
+        guard !exhausted, let navigation, attempt?.navigation === navigation else { return }
         if (error as? URLError)?.code == .cancelled {
             cancel()
         } else {
@@ -98,14 +107,17 @@ final class StartupFeedLoad {
     }
 
     func receivedServerError() -> Bool {
-        guard let navigation = attempt?.navigation else { return false }
+        guard !exhausted, let navigation = attempt?.navigation else { return false }
         DispatchQueue.main.async { [weak self] in self?.fail(navigation, reason: .serverError) }
         return true
     }
 
     func processTerminated() -> Bool {
         // A late termination must not restart a startup that already used its retry.
-        if exhausted { return true }
+        if exhausted {
+            clearAttempt()
+            return true
+        }
         guard let navigation = attempt?.navigation else { return false }
         fail(navigation, reason: .webProcessTerminated)
         return true
@@ -131,12 +143,15 @@ final class StartupFeedLoad {
     }
 
     private func recordProgress() {
-        guard let navigation = attempt?.navigation else { return }
+        guard !exhausted, let navigation = attempt?.navigation else { return }
         setStatus(nil)
         idleCheck?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, attempt?.navigation === navigation else { return }
             setStatus(.stalled)
+            if attempt?.documentFinished == false, contentCheck == nil {
+                scheduleProbe(for: navigation, after: 0)
+            }
         }
         idleCheck = work
         DispatchQueue.main.asyncAfter(deadline: .now() + idleTimeout, execute: work)
@@ -154,20 +169,19 @@ final class StartupFeedLoad {
     }
 
     private func checkPage(for navigation: WKNavigation) {
-        guard attempt?.navigation === navigation else { return }
-        guard !webView.isLoading else {
+        guard let attempt, attempt.navigation === navigation else { return }
+        guard attempt.documentCommitted || attempt.documentFinished else {
             scheduleProbe(for: navigation, after: probeInterval)
             return
         }
-
         let id = UUID()
         probeID = id
         scheduleContentCheck(after: probeTimeout) { [weak self] in
-            guard let self, attempt?.didRetryProbe == false else { return }
+            guard let self, self.attempt?.didRetryProbe == false else { return }
             probeUnavailable(for: navigation, id: id)
         }
         webView.evaluateJavaScript(Self.pageStateScript, in: nil, in: .defaultClient) { [weak self] result in
-            guard let self, attempt?.navigation === navigation, probeID == id else { return }
+            guard let self, self.attempt?.navigation === navigation, probeID == id else { return }
             guard case .success(let value) = result, let page = value as? [String: Any],
                   let state = page["state"] as? String else {
                 probeUnavailable(for: navigation, id: id)
@@ -175,19 +189,29 @@ final class StartupFeedLoad {
             }
 
             probeID = nil
-            attempt?.didRetryProbe = false
+            self.attempt?.didRetryProbe = false
             let activity = page["activity"] as? Int ?? 0
-            let activityChanged = activity != attempt?.requestActivity
-            attempt?.requestActivity = activity
+            let activityChanged = activity != self.attempt?.requestActivity
+            self.attempt?.requestActivity = activity
+            if let progress = page["progress"] as? Int, progress > (self.attempt?.requestProgress ?? 0) {
+                self.attempt?.requestProgress = progress
+                recordProgress()
+            }
+            if exhausted {
+                if state == "ready" { cancel() }
+                else { scheduleProbe(for: navigation, after: probeInterval) }
+                return
+            }
+
             switch state {
             case "ready":
                 cancel()
             case "waiting":
-                attempt?.waitingForRequests = true
+                self.attempt?.waitingForRequests = true
                 scheduleProbe(for: navigation, after: probeInterval)
-            case "blank" where !webView.isLoading:
-                if activityChanged || attempt?.waitingForRequests == true {
-                    attempt?.waitingForRequests = false
+            case "blank" where self.attempt?.documentFinished == true && !webView.isLoading:
+                if activityChanged || self.attempt?.waitingForRequests == true {
+                    self.attempt?.waitingForRequests = false
                     scheduleProbe(for: navigation, after: contentGracePeriod)
                 } else {
                     fail(navigation, reason: .blankPage)
@@ -201,7 +225,7 @@ final class StartupFeedLoad {
     private func probeUnavailable(for navigation: WKNavigation, id: UUID) {
         guard let attempt, attempt.navigation === navigation, probeID == id else { return }
         probeID = nil
-        if !attempt.didRetryProbe {
+        if !attempt.didRetryProbe || exhausted {
             self.attempt?.didRetryProbe = true
             scheduleProbe(for: navigation, after: probeInterval)
         }
@@ -215,6 +239,10 @@ final class StartupFeedLoad {
 
     private func clearAttempt() {
         attempt = nil
+        cancelChecks()
+    }
+
+    private func cancelChecks() {
         probeID = nil
         idleCheck?.cancel()
         idleCheck = nil
@@ -224,7 +252,12 @@ final class StartupFeedLoad {
 
     private func fail(_ navigation: WKNavigation, reason: Failure) {
         guard let attempt, attempt.navigation === navigation else { return }
-        clearAttempt()
+        // A live document can still render after the retry budget runs out.
+        if attempt.isRetry && (attempt.documentCommitted || attempt.documentFinished) && reason != .webProcessTerminated {
+            cancelChecks()
+        } else {
+            clearAttempt()
+        }
         recover(isRetry: attempt.isRetry, reason: reason)
     }
 
@@ -233,6 +266,9 @@ final class StartupFeedLoad {
             exhausted = true
             logger.notice("Startup feed failed after retry: \(reason.rawValue, privacy: .public)")
             setStatus(.failed)
+            if let navigation = attempt?.navigation {
+                scheduleProbe(for: navigation, after: probeInterval)
+            }
         } else {
             logger.notice("Retrying startup feed: \(reason.rawValue, privacy: .public)")
             load(isRetry: true)
@@ -245,15 +281,17 @@ final class StartupFeedLoad {
             if (!/^\/foryou\/?$/.test(location.pathname)) return;
             let pending = 0;
             let activity = 0;
+            let progress = 0;
             let tracking = true;
             const restorations = [];
             const publish = () => {
-                document.documentElement?.setAttribute('data-tokmac-startup-requests', `${pending}:${activity}`);
+                document.documentElement?.setAttribute('data-tokmac-startup-requests', `${pending}:${activity}:${progress}`);
             };
-            const change = delta => {
+            const change = (delta, advanced = false) => {
                 if (!tracking) return;
                 pending += delta;
                 activity++;
+                if (advanced) progress++;
                 publish();
             };
             const trackPromise = (target, receiver, args) => {
@@ -261,7 +299,7 @@ final class StartupFeedLoad {
                 if (!tracking) return promise;
                 change(1);
                 return promise.then(value => {
-                    change(-1);
+                    change(-1, true);
                     return value;
                 }, error => {
                     change(-1);
@@ -282,14 +320,85 @@ final class StartupFeedLoad {
             for (const name of ['arrayBuffer', 'blob', 'bytes', 'formData', 'json', 'text']) {
                 wrap(Response.prototype, name);
             }
+            const readers = new WeakSet();
+            for (const name of ['ReadableStreamDefaultReader', 'ReadableStreamBYOBReader']) {
+                const prototype = window[name]?.prototype;
+                if (!prototype) continue;
+                const closed = Object.getOwnPropertyDescriptor(prototype, 'closed')?.get;
+                if (!closed) continue;
+                wrap(prototype, 'read', (target, reader, args) => {
+                    const promise = Reflect.apply(target, reader, args);
+                    if (!tracking) return promise;
+                    if (!readers.has(reader)) {
+                        // Keep a stream pending between reads, until it closes, errors or loses its lock.
+                        const completion = Reflect.apply(closed, reader, []);
+                        readers.add(reader);
+                        change(1);
+                        completion.then(() => change(-1), () => change(-1));
+                    }
+                    return promise.then(result => {
+                        if (!result.done) change(0, true);
+                        return result;
+                    });
+                });
+            }
+            if (window.ReadableStream) {
+                const iterators = new WeakSet();
+                const trackIterator = (target, stream, args) => {
+                    const iterator = Reflect.apply(target, stream, args);
+                    if (!tracking || iterators.has(iterator)) return iterator;
+                    iterators.add(iterator);
+                    let reading = false;
+                    const finish = () => {
+                        if (!reading) return;
+                        reading = false;
+                        change(-1);
+                    };
+                    const failed = error => {
+                        finish();
+                        throw error;
+                    };
+                    wrap(iterator, 'next', (next, receiver, args) => {
+                        const promise = Reflect.apply(next, receiver, args);
+                        if (!tracking) return promise;
+                        if (!reading) {
+                            reading = true;
+                            change(1);
+                        }
+                        return promise.then(result => {
+                            if (result.done) finish();
+                            else change(0, true);
+                            return result;
+                        }, failed);
+                    });
+                    wrap(iterator, 'return', (end, receiver, args) => {
+                        return Reflect.apply(end, receiver, args).then(result => {
+                            finish();
+                            return result;
+                        }, failed);
+                    });
+                    return iterator;
+                };
+                wrap(ReadableStream.prototype, 'pipeTo');
+                wrap(ReadableStream.prototype, 'values', trackIterator);
+                wrap(ReadableStream.prototype, Symbol.asyncIterator, trackIterator);
+            }
             wrap(XMLHttpRequest.prototype, 'send', (target, request, args) => {
                 if (!tracking) return Reflect.apply(target, request, args);
                 let finished = false;
+                let received = 0;
+                const onProgress = event => {
+                    if (event.loaded <= received) return;
+                    received = event.loaded;
+                    change(0, true);
+                };
                 const complete = () => {
                     if (finished) return;
                     finished = true;
+                    request.removeEventListener('progress', onProgress);
                     change(-1);
                 };
+                request.addEventListener('progress', onProgress);
                 request.addEventListener('loadend', complete, { once: true });
                 change(1);
                 try {
@@ -311,20 +420,29 @@ final class StartupFeedLoad {
     private static let pageStateScript = #"""
         (() => {
             const tracker = document.documentElement?.getAttribute('data-tokmac-startup-requests');
-            const [pending, activity] = (tracker || '0:0').split(':').map(Number);
-            if (document.readyState !== 'complete') return {state: 'waiting', activity};
-            if (location.href === 'about:blank') return {state: 'blank', activity};
-            if (!/^\/foryou\/?$/.test(location.pathname)) return {state: 'ready', activity};
-            const hasContent = document.body?.innerText.trim() ||
-                Array.from(document.querySelectorAll('video, img, canvas, iframe')).some(element => {
-                    const rect = element.getBoundingClientRect();
-                    return rect.width >= 32 && rect.height >= 32 && getComputedStyle(element).visibility === 'visible';
-                });
-            if (hasContent) {
+            const [pending, activity, progress] = (tracker || '0:0:0').split(':').map(Number);
+            const result = state => ({state, activity, progress});
+            if (location.href === 'about:blank') return result('blank');
+            if (!/^\/foryou\/?$/.test(location.pathname)) return result('ready');
+            const visible = element => {
+                const rect = element.getBoundingClientRect();
+                const style = getComputedStyle(element);
+                return rect.width >= 32 && rect.height >= 32 && style.visibility === 'visible' && style.opacity !== '0';
+            };
+            const feedCard = '[data-e2e="feed-video"], [data-e2e="recommend-list-item-container"], [data-e2e="feed-item"], article';
+            const videoReady = Array.from(document.querySelectorAll('video'))
+                .some(video => video.readyState >= 2 && visible(video));
+            const photoReady = Array.from(document.querySelectorAll('img'))
+                .some(img => img.complete && img.naturalWidth > 0 && img.closest(feedCard) && visible(img));
+            if (videoReady || photoReady) {
                 document.dispatchEvent(new Event('tokmac-startup-content-ready'));
-                return {state: 'ready', activity};
+                return result('ready');
             }
-            return {state: !tracker || pending > 0 ? 'waiting' : 'blank', activity};
+            if (document.readyState !== 'complete' || !tracker || pending > 0) return result('waiting');
+            // Visible controls and loading placeholders do not prove that the feed recovered.
+            const hasContent = document.body?.innerText.trim() ||
+                Array.from(document.querySelectorAll('video, img, canvas, iframe')).some(visible);
+            return result(hasContent ? 'visible' : 'blank');
         })()
         """#
 }

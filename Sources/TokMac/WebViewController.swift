@@ -532,6 +532,10 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
         startupFeed.navigationStarted(navigation)
     }
 
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        startupFeed.navigationCommitted(navigation)
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         updateCleanModeState()
         updateAutoNextState()

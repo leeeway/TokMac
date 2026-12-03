@@ -13,31 +13,70 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def respond(self, body, mime, *, delay_body=False):
+    def handle(self):
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def respond(self, body, mime, *, delay=0):
         self.send_response(200)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        if delay_body:
+        if delay:
             self.wfile.write(body[:1])
             self.wfile.flush()
-            sleep(1.2)
+            sleep(delay)
             body = body[1:]
         self.wfile.write(body)
 
     def do_GET(self):
         url = urlsplit(self.path)
         if url.path == "/foryou":
-            xhr = parse_qs(url.query).get("test") == ["waitForXHR"]
-            request = """
+            scenario = parse_qs(url.query)["test"][0]
+            xhr = """
                 const request = new XMLHttpRequest();
-                request.open('GET', '/videos');
-                request.addEventListener('load', render);
+                request.open('GET', endpoint);
+                request.onload = resolve;
                 request.send();
-            """ if xhr else """
-                fetch('/videos').then(response => response.json()).then(render);
             """
+            scripts = {
+                "waitForXHR": f"const endpoint = '/videos'; const resolve = render; {xhr}",
+                "resumedBetweenRequests": f"""
+                    const load = endpoint => new Promise(resolve => {{ {xhr} }});
+                    load('/videos').then(() => {{
+                        document.documentElement.dataset.awaitingSecond = 'yes';
+                        return load('/videos');
+                    }}).then(render);
+                """,
+                "waitForStream": """
+                    (async () => {
+                        const response = await fetch('/videos');
+                        const reader = response.body.getReader();
+                        await reader.read();
+                        await new Promise(resolve => setTimeout(resolve, 750));
+                        while (!(await reader.read()).done) {}
+                        render();
+                    })();
+                """,
+                "waitForStreamIterator": """
+                    (async () => {
+                        const response = await fetch('/videos');
+                        if (typeof response.body[Symbol.asyncIterator] === 'function') {
+                            for await (const chunk of response.body) {
+                                await new Promise(resolve => setTimeout(resolve, 650));
+                            }
+                        } else {
+                            const reader = response.body.getReader();
+                            while (!(await reader.read()).done) {}
+                        }
+                        render();
+                    })();
+                """,
+            }
+            request = scripts.get(scenario, "fetch('/videos').then(response => response.json()).then(render);")
             html = f"""<!doctype html><html><body><div id="feed"></div><script>
                 function render() {{
                     document.querySelector('#feed').innerHTML = '<video width="320" height="180"></video>';
@@ -46,10 +85,7 @@ class Handler(BaseHTTPRequestHandler):
                 </script></body></html>"""
             self.respond(html.encode(), "text/html; charset=utf-8")
         elif url.path == "/videos":
-            try:
-                self.respond(b'{"loaded":true}', "application/json", delay_body=True)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            self.respond(b'{"loaded":true}', "application/json", delay=1.2)
         else:
             self.send_error(404)
 
