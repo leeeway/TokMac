@@ -42,6 +42,17 @@ class Handler(BaseHTTPRequestHandler):
                 request.onload = resolve;
                 request.send();
             """
+            worker = """
+                const readInWorker = onDone => {
+                    const worker = new Worker('/stream-worker.js');
+                    worker.onmessage = event => {
+                        if (event.data === 'done') {
+                            worker.terminate();
+                            onDone();
+                        }
+                    };
+                };
+            """
             scripts = {
                 "waitForXHR": f"const endpoint = '/videos'; const resolve = render; {xhr}",
                 "resumedBetweenRequests": f"""
@@ -75,6 +86,22 @@ class Handler(BaseHTTPRequestHandler):
                         render();
                     })();
                 """,
+                "resumePipe": """
+                    (async () => {
+                        const response = await fetch('/chunks');
+                        let chunks = 0;
+                        const sink = Object.freeze({
+                            write() {
+                                if (this !== sink) throw new Error('Sink receiver changed');
+                                document.documentElement.dataset.pipeChunks = ++chunks;
+                            }
+                        });
+                        await response.body.pipeTo(new WritableStream(sink));
+                        render();
+                    })();
+                """,
+                "waitForWorkerStream": worker + "readInWorker(render);",
+                "stopAfterWorkerEnds": worker + "readInWorker(() => {});",
             }
             request = scripts.get(scenario, "fetch('/videos').then(response => response.json()).then(render);")
             html = f"""<!doctype html><html><body><div id="feed"></div><script>
@@ -86,6 +113,27 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(html.encode(), "text/html; charset=utf-8")
         elif url.path == "/videos":
             self.respond(b'{"loaded":true}', "application/json", delay=1.2)
+        elif url.path == "/stream-worker.js":
+            self.respond(b"""
+                (async () => {
+                    const response = await fetch('/chunks');
+                    const reader = response.body.getReader();
+                    while (!(await reader.read()).done) {}
+                    postMessage('done');
+                })();
+                """, "text/javascript")
+        elif url.path == "/chunks":
+            chunk = b"x" * 1024
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(3 * len(chunk)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            for index in range(3):
+                if index:
+                    sleep(0.9)
+                self.wfile.write(chunk)
+                self.wfile.flush()
         else:
             self.send_error(404)
 

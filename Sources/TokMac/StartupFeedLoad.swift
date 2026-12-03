@@ -18,6 +18,7 @@ final class StartupFeedLoad {
     private struct Attempt {
         let navigation: WKNavigation
         let isRetry: Bool
+        var replacedNavigation: WKNavigation?
         var progress = 0.0
         var requestActivity = 0
         var requestProgress = 0
@@ -25,6 +26,9 @@ final class StartupFeedLoad {
         var documentFinished = false
         var waitingForRequests = false
         var didRetryProbe = false
+        var interrupted = false
+        var replacedProcessError = false
+        var deferredProcessExit = false
     }
 
     private let webView: WKWebView
@@ -39,6 +43,7 @@ final class StartupFeedLoad {
     private var exhausted = false
     private var status: Status?
     private var progressObservation: NSKeyValueObservation?
+    private var loadingObservation: NSKeyValueObservation?
     private var idleCheck: DispatchWorkItem?
     private var contentCheck: DispatchWorkItem?
     private var probeID: UUID?
@@ -61,6 +66,9 @@ final class StartupFeedLoad {
         )
         progressObservation = webView.observe(\.estimatedProgress, options: .new) { [weak self] _, _ in
             DispatchQueue.main.async { [weak self] in self?.observeNavigationProgress() }
+        }
+        loadingObservation = webView.observe(\.isLoading, options: .new) { [weak self] _, _ in
+            DispatchQueue.main.async { [weak self] in self?.resolveDeferredProcessExit() }
         }
     }
 
@@ -85,7 +93,9 @@ final class StartupFeedLoad {
 
     func navigationFinished(_ navigation: WKNavigation?) {
         guard let navigation, attempt?.navigation === navigation else { return }
+        navigationCommitted(navigation)
         attempt?.documentFinished = true
+        attempt?.interrupted = false
         recordProgress()
         scheduleProbe(for: navigation, after: contentGracePeriod)
     }
@@ -93,17 +103,36 @@ final class StartupFeedLoad {
     func navigationCommitted(_ navigation: WKNavigation?) {
         guard let navigation, attempt?.navigation === navigation else { return }
         attempt?.documentCommitted = true
+        if attempt?.deferredProcessExit == true {
+            attempt?.deferredProcessExit = false
+            attempt?.replacedNavigation = nil
+        }
     }
 
     func navigationFailed(_ navigation: WKNavigation?, error: Error) {
-        guard !exhausted, let navigation, attempt?.navigation === navigation else { return }
-        if (error as? URLError)?.code == .cancelled {
-            cancel()
-        } else {
-            // The process termination delegate accounts for that error once.
-            guard (error as? WKError)?.code != .webContentProcessTerminated else { return }
-            fail(navigation, reason: .navigationError)
+        guard !exhausted, let navigation, let attempt else { return }
+        let processError = (error as? WKError)?.code == .webContentProcessTerminated
+        if attempt.replacedNavigation === navigation && processError {
+            if attempt.deferredProcessExit {
+                self.attempt?.deferredProcessExit = false
+                self.attempt?.replacedNavigation = nil
+            } else {
+                self.attempt?.replacedProcessError = true
+            }
+            return
         }
+        guard attempt.navigation === navigation else { return }
+        if processError || (error as? URLError)?.code == .cancelled {
+            // A replacement navigation or an explicit user action can still cancel startup.
+            // Keep the budget until then so the process delegate can finish this attempt.
+            self.attempt?.interrupted = true
+            probeID = nil
+            contentCheck?.cancel()
+            contentCheck = nil
+            if attempt.deferredProcessExit { fail(navigation, reason: .webProcessTerminated) }
+            return
+        }
+        fail(navigation, reason: .navigationError)
     }
 
     func receivedServerError() -> Bool {
@@ -118,12 +147,30 @@ final class StartupFeedLoad {
             clearAttempt()
             return true
         }
-        guard let navigation = attempt?.navigation else { return false }
-        fail(navigation, reason: .webProcessTerminated)
+        guard let attempt else { return false }
+        if attempt.isRetry && !attempt.interrupted {
+            if attempt.replacedProcessError {
+                self.attempt?.replacedProcessError = false
+                self.attempt?.replacedNavigation = nil
+                return true
+            }
+            if attempt.replacedNavigation != nil && !attempt.documentCommitted && webView.isLoading {
+                // The callback has no navigation identity. Give the provisional retry a
+                // chance to commit before attributing the previous process's exit to it.
+                self.attempt?.deferredProcessExit = true
+                return true
+            }
+        }
+        fail(attempt.navigation, reason: .webProcessTerminated)
         return true
     }
 
-    private func load(isRetry: Bool) {
+    private func resolveDeferredProcessExit() {
+        guard let attempt, attempt.deferredProcessExit, !webView.isLoading else { return }
+        fail(attempt.navigation, reason: .webProcessTerminated)
+    }
+
+    private func load(isRetry: Bool, replacedNavigation: WKNavigation? = nil) {
         let request = URLRequest(url: feedURL,
                                  cachePolicy: isRetry ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy,
                                  timeoutInterval: Self.requestTimeout)
@@ -131,7 +178,7 @@ final class StartupFeedLoad {
             recover(isRetry: isRetry, reason: .requestRejected)
             return
         }
-        attempt = Attempt(navigation: navigation, isRetry: isRetry)
+        attempt = Attempt(navigation: navigation, isRetry: isRetry, replacedNavigation: replacedNavigation)
         recordProgress()
     }
 
@@ -169,7 +216,7 @@ final class StartupFeedLoad {
     }
 
     private func checkPage(for navigation: WKNavigation) {
-        guard let attempt, attempt.navigation === navigation else { return }
+        guard let attempt, attempt.navigation === navigation, !attempt.interrupted else { return }
         guard attempt.documentCommitted || attempt.documentFinished else {
             scheduleProbe(for: navigation, after: probeInterval)
             return
@@ -225,10 +272,10 @@ final class StartupFeedLoad {
     private func probeUnavailable(for navigation: WKNavigation, id: UUID) {
         guard let attempt, attempt.navigation === navigation, probeID == id else { return }
         probeID = nil
-        if !attempt.didRetryProbe || exhausted {
-            self.attempt?.didRetryProbe = true
-            scheduleProbe(for: navigation, after: probeInterval)
-        }
+        self.attempt?.didRetryProbe = true
+        // An explicit error can recover. A timed-out follow-up keeps its in-flight
+        // result instead of queuing evaluations on an unresponsive renderer.
+        scheduleProbe(for: navigation, after: attempt.didRetryProbe ? 2 * probeInterval : probeInterval)
     }
 
     private func setStatus(_ newStatus: Status?) {
@@ -258,10 +305,10 @@ final class StartupFeedLoad {
         } else {
             clearAttempt()
         }
-        recover(isRetry: attempt.isRetry, reason: reason)
+        recover(isRetry: attempt.isRetry, reason: reason, navigation: navigation)
     }
 
-    private func recover(isRetry: Bool, reason: Failure) {
+    private func recover(isRetry: Bool, reason: Failure, navigation: WKNavigation? = nil) {
         if isRetry {
             exhausted = true
             logger.notice("Startup feed failed after retry: \(reason.rawValue, privacy: .public)")
@@ -271,7 +318,7 @@ final class StartupFeedLoad {
             }
         } else {
             logger.notice("Retrying startup feed: \(reason.rawValue, privacy: .public)")
-            load(isRetry: true)
+            load(isRetry: true, replacedNavigation: reason == .webProcessTerminated ? nil : navigation)
         }
     }
 
@@ -294,28 +341,51 @@ final class StartupFeedLoad {
                 if (advanced) progress++;
                 publish();
             };
-            const trackPromise = (target, receiver, args) => {
-                const promise = Reflect.apply(target, receiver, args);
+            const trackOperation = (promise, settled = () => {}) => {
                 if (!tracking) return promise;
                 change(1);
                 return promise.then(value => {
+                    settled();
                     change(-1, true);
                     return value;
                 }, error => {
+                    settled();
                     change(-1);
                     throw error;
                 });
             };
-            const wrap = (object, name, apply = trackPromise) => {
+            const trackPromise = (target, receiver, args) => trackOperation(Reflect.apply(target, receiver, args));
+            const installProxy = (object, name, handler) => {
                 const original = object[name];
                 if (typeof original !== 'function') return;
-                const proxy = new Proxy(original, { apply });
+                const proxy = new Proxy(original, handler);
                 object[name] = proxy;
                 restorations.push(() => {
                     if (object[name] === proxy) object[name] = original;
                 });
             };
+            const wrap = (object, name, apply = trackPromise) => installProxy(object, name, { apply });
             wrap(window, 'fetch');
+            if (window.Worker) {
+                const workers = new WeakSet();
+                installProxy(window, 'Worker', {
+                    construct(target, args, newTarget) {
+                        const worker = Reflect.construct(target, args, newTarget);
+                        if (tracking) {
+                            // Worker requests are opaque to the document. Keep waiting until
+                            // the page ends the worker or the feed supplies visible content.
+                            workers.add(worker);
+                            change(1);
+                        }
+                        return worker;
+                    }
+                });
+                wrap(Worker.prototype, 'terminate', (target, worker, args) => {
+                    const result = Reflect.apply(target, worker, args);
+                    if (workers.delete(worker)) change(-1);
+                    return result;
+                });
+            }
             // fetch resolves at the headers; the body can still be arriving.
             for (const name of ['arrayBuffer', 'blob', 'bytes', 'formData', 'json', 'text']) {
                 wrap(Response.prototype, name);
@@ -343,6 +413,45 @@ final class StartupFeedLoad {
                 });
             }
             if (window.ReadableStream) {
+                const pipes = new WeakMap();
+                if (window.WritableStream) {
+                    installProxy(window, 'WritableStream', {
+                        construct(target, args, newTarget) {
+                            const sink = args[0];
+                            if (!tracking || !sink || !['object', 'function'].includes(typeof sink)) {
+                                return Reflect.construct(target, args, newTarget);
+                            }
+                            let destination;
+                            // Keep native pipeTo backpressure, abort and lock handling.
+                            // Observe the chunks delivered to the existing JS sink instead.
+                            const adapter = Object.create(null);
+                            for (const name of ['type', 'start', 'write', 'close', 'abort']) {
+                                if (!Reflect.has(sink, name)) continue;
+                                Object.defineProperty(adapter, name, { get() {
+                                    const value = Reflect.get(sink, name);
+                                    if (name === 'type' || typeof value !== 'function') return value;
+                                    return (...values) => {
+                                        if (name === 'write' && pipes.has(destination)) change(0, true);
+                                        return Reflect.apply(value, sink, values);
+                                    };
+                                }});
+                            }
+                            destination = Reflect.construct(target, [adapter, ...args.slice(1)], newTarget);
+                            return destination;
+                        }
+                    });
+                }
+                wrap(ReadableStream.prototype, 'pipeTo', (target, stream, args) => {
+                    const promise = Reflect.apply(target, stream, args);
+                    const destination = args[0];
+                    if (!tracking || !destination || typeof destination !== 'object') return promise;
+                    pipes.set(destination, (pipes.get(destination) || 0) + 1);
+                    return trackOperation(promise, () => {
+                        const remaining = pipes.get(destination) - 1;
+                        if (remaining === 0) pipes.delete(destination);
+                        else pipes.set(destination, remaining);
+                    });
+                });
                 const iterators = new WeakSet();
                 const trackIterator = (target, stream, args) => {
                     const iterator = Reflect.apply(target, stream, args);
@@ -379,7 +488,6 @@ final class StartupFeedLoad {
                     });
                     return iterator;
                 };
-                wrap(ReadableStream.prototype, 'pipeTo');
                 wrap(ReadableStream.prototype, 'values', trackIterator);
                 wrap(ReadableStream.prototype, Symbol.asyncIterator, trackIterator);
             }
