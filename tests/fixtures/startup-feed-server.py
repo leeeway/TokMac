@@ -1,6 +1,7 @@
 """Loopback fixture for requests that outlive WebKit's document load."""
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import count
 from pathlib import Path
 import sys
 from threading import Event
@@ -8,8 +9,10 @@ from time import sleep
 from urllib.parse import parse_qs, urlsplit
 
 stream_gates = {
-    scenario: (Event(), Event()) for scenario in ("resumedBetweenRequests", "resumePipe")
+    scenario: (Event(), Event())
+    for scenario in ("resumedBetweenRequests", "resumePipe", "waitForWorkerStream")
 }
+self_closing_worker_loads = count()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -48,12 +51,14 @@ class Handler(BaseHTTPRequestHandler):
                 request.send();
             """
             worker = """
-                const readInWorker = onDone => {
-                    const worker = new Worker('/stream-worker.js');
+                const readInWorker = (test, onDone) => {
+                    const worker = new Worker('/stream-worker.js?test=' + test);
                     worker.onmessage = event => {
                         if (event.data === 'done') {
-                            worker.terminate();
+                            if (test === 'stopAfterWorkerEnds') worker.terminate();
                             onDone();
+                        } else {
+                            document.documentElement.dataset.receivedBytes = event.data;
                         }
                     };
                 };
@@ -111,9 +116,15 @@ class Handler(BaseHTTPRequestHandler):
                         render();
                     })();
                 """,
-                "waitForWorkerStream": worker + "readInWorker(render);",
-                "stopAfterWorkerEnds": worker + "readInWorker(() => {});",
+                "waitForWorkerStream": worker + "readInWorker('waitForWorkerStream', render);",
+                "stopAfterWorkerEnds": worker + "readInWorker('stopAfterWorkerEnds', () => {});",
+                "retryAfterWorkerCloses": worker + "readInWorker('retryAfterWorkerCloses', () => {});",
             }
+            if scenario == "retryAfterWorkerCloses" and next(self_closing_worker_loads):
+                self.respond(b"""<article><img width="320" height="180"
+                    src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1' height='1'/%3E"></article>""",
+                    "text/html; charset=utf-8")
+                return
             request = scripts.get(scenario, "fetch('/videos').then(response => response.json()).then(render);")
             html = f"""<!doctype html><html><body><div id="feed"></div><script>
                 function render() {{
@@ -147,10 +158,17 @@ class Handler(BaseHTTPRequestHandler):
         elif url.path == "/stream-worker.js":
             self.respond(b"""
                 (async () => {
-                    const response = await fetch('/chunks');
+                    const test = new URLSearchParams(location.search).get('test');
+                    const endpoint = test === 'waitForWorkerStream' ? '/gated-stream?test=' + test : '/chunks';
+                    const response = await fetch(endpoint);
                     const reader = response.body.getReader();
-                    while (!(await reader.read()).done) {}
+                    let received = 0;
+                    for (let chunk; !(chunk = await reader.read()).done;) {
+                        received += chunk.value.byteLength;
+                        if (test === 'waitForWorkerStream') postMessage(received);
+                    }
                     postMessage('done');
+                    if (test !== 'stopAfterWorkerEnds') close();
                 })();
                 """, "text/javascript")
         elif url.path == "/chunks":

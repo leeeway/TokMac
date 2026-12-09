@@ -513,11 +513,12 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
             cancelDownload()
             showDownloadHUD().showError(message: "网页进程已退出，视频下载已取消")
         }
+        if startupFeed.processTerminated(reloadIfNeeded: { [weak self] in self?.recoverWebPage() }) { return }
+        recoverWebPage()
+    }
+
+    private func recoverWebPage() {
         let now = ProcessInfo.processInfo.systemUptime
-        if startupFeed.processTerminated() {
-            lastProcessRecovery = now
-            return
-        }
         if let previous = lastProcessRecovery, now - previous < 30 {
             if !isCommittingDownload {
                 showDownloadHUD().showToast(title: "网页进程反复退出", subtitle: "按 Cmd+R 重新加载")
