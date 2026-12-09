@@ -64,6 +64,7 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
     private var failures = 0
     private var verificationScheduled = false
     private var slowTask: WKURLSchemeTask?
+    private var resumeStalledResponse: (() -> Void)?
     private var slowPageCommitted = false
     private var initialNavigation: WKNavigation?
     private var currentNavigation: WKNavigation?
@@ -92,7 +93,12 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
 
     private func updateStatus(_ status: StartupFeedLoad.Status?) {
         self.status = status
-        if status == .stalled { sawStalled = true }
+        if status == .stalled {
+            sawStalled = true
+            let resume = resumeStalledResponse
+            resumeStalledResponse = nil
+            resume?()
+        }
         if scenario.usesGatedStream && releasedMiddleChunk && !clearedBetweenRequests && status == nil {
             webView.evaluateJavaScript("""
                 !document.querySelector('video') &&
@@ -168,12 +174,16 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
             if scenario == .finishSlowPage {
                 sendSlowPage(to: task, remainingChunks: 5, body: body)
             } else {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak self] in
+                let resume = { [weak self] in
                     guard let self, slowTask === task else { return }
-                    guard status == .stalled else { fail("Expected a persistent stall hint before the response resumes") }
                     slowTask = nil
                     task.didReceive(body)
                     task.didFinish()
+                }
+                if status == .stalled {
+                    resume()
+                } else {
+                    resumeStalledResponse = resume
                 }
             }
             return
@@ -230,7 +240,10 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
     }
 
     func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {
-        if slowTask === task { slowTask = nil }
+        if slowTask === task {
+            slowTask = nil
+            resumeStalledResponse = nil
+        }
     }
 
     private func sendSlowPage(to task: WKURLSchemeTask, remainingChunks: Int, body: Data) {
@@ -299,10 +312,24 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
             guard feed.processTerminated() else { fail("Startup process exit escaped its retry limit") }
         } else if scenario.usesGatedStream {
             checkGatedStream(until: ProcessInfo.processInfo.systemUptime + 12)
+        } else if scenario == .stalledThenResumed {
+            waitForRecoveredFeed(until: ProcessInfo.processInfo.systemUptime + 8)
         } else if scenario.usesHTTP {
             if requests == scenario.expectedRequests && !scenario.expectsFailure { verifyDelayedContent() }
         } else if requests == scenario.expectedRequests && !scenario.expectsFailure {
             verify(after: 0.6)
+        }
+    }
+
+    private func waitForRecoveredFeed(until deadline: TimeInterval) {
+        if !feed.isManagingStartup && status == nil {
+            verify(after: 0)
+        } else if ProcessInfo.processInfo.systemUptime < deadline {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                self?.waitForRecoveredFeed(until: deadline)
+            }
+        } else {
+            fail("The stall hint did not clear after the feed rendered")
         }
     }
 
@@ -411,6 +438,8 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
             if scenario == .latePreviousExit || scenario == .latePreviousExitAfterCommit, status != nil || feed.isManagingStartup {
                 fail("The retry did not reach ready after the previous process exited")
             }
+            feed.cancel()
+            webView.stopLoading()
             print("Startup WebKit check passed: \(scenario.rawValue)")
             onSuccess()
         }
@@ -427,18 +456,28 @@ struct StartupFeedSmoke {
     @MainActor static func main() {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
-        var remaining = StartupFeedProbe.Scenario.allCases.count
-        let probes = StartupFeedProbe.Scenario.allCases.map { scenario in
-            StartupFeedProbe(scenario: scenario, port: CommandLine.arguments[1]) {
+        let scenarios: [StartupFeedProbe.Scenario] = [.finishSlowPage] +
+            StartupFeedProbe.Scenario.allCases.filter { $0 != .finishSlowPage }
+        var next = 0
+        var remaining = scenarios.count
+        var probes: [StartupFeedProbe] = []
+        func startNext() {
+            guard next < scenarios.count else { return }
+            let scenario = scenarios[next]
+            next += 1
+            let probe = StartupFeedProbe(scenario: scenario, port: CommandLine.arguments[1]) {
                 remaining -= 1
                 if remaining == 0 { exit(0) }
+                startNext()
             }
+            probes.append(probe)
+            probe.start()
         }
-        probes.forEach { $0.start() }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 55) {
+        for _ in 0..<4 { startNext() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 75) {
             print("Startup WebKit checks timed out with \(remaining) unfinished scenarios")
             exit(2)
         }
-        withExtendedLifetime(probes) { app.run() }
+        app.run()
     }
 }
