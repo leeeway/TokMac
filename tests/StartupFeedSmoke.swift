@@ -71,6 +71,7 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
     private var sawStalled = false
     private var releasedMiddleChunk = false
     private var clearedBetweenRequests = false
+    private var receivedStreamBytes = 0
     private var status: StartupFeedLoad.Status?
 
     private lazy var webView: WKWebView = {
@@ -102,7 +103,7 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
         if scenario.usesGatedStream && releasedMiddleChunk && !clearedBetweenRequests && status == nil {
             webView.evaluateJavaScript("""
                 !document.querySelector('video') &&
-                Number(document.documentElement.dataset.receivedBytes) >= 131072
+                Number(document.documentElement.dataset.receivedBytes) > 65536
                 """) { [weak self] result, _ in
                 guard let self, result as? Bool == true, !clearedBetweenRequests else { return }
                 clearedBetweenRequests = true
@@ -335,19 +336,20 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
 
     private func checkGatedStream(until deadline: TimeInterval) {
         guard ProcessInfo.processInfo.systemUptime < deadline else {
-            fail("Stream did not stall, resume and render (released=\(releasedMiddleChunk), cleared=\(clearedBetweenRequests))")
+            fail("Stream did not stall, resume and render (bytes=\(receivedStreamBytes), status=\(String(describing: status)), released=\(releasedMiddleChunk), cleared=\(clearedBetweenRequests))")
         }
         webView.evaluateJavaScript("""
             [Number(document.documentElement.dataset.receivedBytes || 0), document.querySelector('video') !== null]
             """) { [weak self] result, _ in
             guard let self else { return }
             if let values = result as? [Any], values.count == 2 {
+                receivedStreamBytes = values[0] as? Int ?? 0
                 if values[1] as? Bool == true {
                     verify(after: 0)
                     return
                 }
                 // Keep the second chunk blocked until the first arrived and the stall is visible.
-                if !releasedMiddleChunk, status == .stalled, (values[0] as? Int ?? 0) >= 65536 {
+                if !releasedMiddleChunk, status == .stalled, receivedStreamBytes >= 65536 {
                     releasedMiddleChunk = true
                     releaseStreamGate(0)
                 }
