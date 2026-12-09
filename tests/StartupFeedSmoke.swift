@@ -50,9 +50,11 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
         }
 
         var usesShortIdleTimeout: Bool {
-            self == .stalledThenResumed || self == .resumedBetweenRequests || self == .resumePipe ||
+            self == .stalledThenResumed || usesGatedStream ||
                 self == .recoverAfterProbeErrors
         }
+
+        var usesGatedStream: Bool { self == .resumedBetweenRequests || self == .resumePipe }
     }
 
     private let scenario: Scenario
@@ -66,6 +68,7 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
     private var initialNavigation: WKNavigation?
     private var currentNavigation: WKNavigation?
     private var sawStalled = false
+    private var releasedMiddleChunk = false
     private var clearedBetweenRequests = false
     private var status: StartupFeedLoad.Status?
 
@@ -90,12 +93,14 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
     private func updateStatus(_ status: StartupFeedLoad.Status?) {
         self.status = status
         if status == .stalled { sawStalled = true }
-        if (scenario == .resumedBetweenRequests || scenario == .resumePipe) && sawStalled && status == nil {
+        if scenario.usesGatedStream && releasedMiddleChunk && !clearedBetweenRequests && status == nil {
             webView.evaluateJavaScript("""
                 !document.querySelector('video') &&
-                (document.documentElement.dataset.awaitingSecond === 'yes' || Number(document.documentElement.dataset.pipeChunks) >= 2)
+                Number(document.documentElement.dataset.receivedBytes) >= 131072
                 """) { [weak self] result, _ in
-                if result as? Bool == true { self?.clearedBetweenRequests = true }
+                guard let self, result as? Bool == true, !clearedBetweenRequests else { return }
+                clearedBetweenRequests = true
+                releaseStreamGate(1)
             }
         }
         guard status == .failed else { return }
@@ -292,11 +297,51 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
             let error = WKError(.webContentProcessTerminated)
             feed.navigationFailed(navigation, error: error)
             guard feed.processTerminated() else { fail("Startup process exit escaped its retry limit") }
+        } else if scenario.usesGatedStream {
+            checkGatedStream(until: ProcessInfo.processInfo.systemUptime + 12)
         } else if scenario.usesHTTP {
             if requests == scenario.expectedRequests && !scenario.expectsFailure { verifyDelayedContent() }
         } else if requests == scenario.expectedRequests && !scenario.expectsFailure {
             verify(after: 0.6)
         }
+    }
+
+    private func checkGatedStream(until deadline: TimeInterval) {
+        guard ProcessInfo.processInfo.systemUptime < deadline else {
+            fail("Stream did not stall, resume and render (released=\(releasedMiddleChunk), cleared=\(clearedBetweenRequests))")
+        }
+        webView.evaluateJavaScript("""
+            [Number(document.documentElement.dataset.receivedBytes || 0), document.querySelector('video') !== null]
+            """) { [weak self] result, _ in
+            guard let self else { return }
+            if let values = result as? [Any], values.count == 2 {
+                if values[1] as? Bool == true {
+                    verify(after: 0)
+                    return
+                }
+                // Keep the second chunk blocked until the first arrived and the stall is visible.
+                if !releasedMiddleChunk, status == .stalled, (values[0] as? Int ?? 0) >= 65536 {
+                    releasedMiddleChunk = true
+                    releaseStreamGate(0)
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                self?.checkGatedStream(until: deadline)
+            }
+        }
+    }
+
+    private func releaseStreamGate(_ gate: Int) {
+        var endpoint = URLComponents(url: url, resolvingAgainstBaseURL: false)!
+        endpoint.path = "/release-stream"
+        endpoint.queryItems = [URLQueryItem(name: "test", value: scenario.rawValue),
+                               URLQueryItem(name: "gate", value: String(gate))]
+        URLSession.shared.dataTask(with: endpoint.url!) { [weak self] _, response, error in
+            guard error == nil, (response as? HTTPURLResponse)?.statusCode == 200 else {
+                DispatchQueue.main.async { [weak self] in self?.fail("Could not release stream gate \(gate)") }
+                return
+            }
+        }.resume()
     }
 
     private func recoverAfterProbeErrors() {
@@ -354,7 +399,7 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
             if scenario == .stalledThenResumed, !sawStalled || status != nil {
                 fail("Stall hint did not clear after the original request resumed")
             }
-            if scenario == .resumedBetweenRequests || scenario == .resumePipe, !clearedBetweenRequests {
+            if scenario.usesGatedStream, !clearedBetweenRequests {
                 fail("Stall hint survived renewed network progress")
             }
             if scenario == .recoverVideoAfterFailure, status != nil || feed.isManagingStartup {

@@ -3,8 +3,13 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import sys
+from threading import Event
 from time import sleep
 from urllib.parse import parse_qs, urlsplit
+
+stream_gates = {
+    scenario: (Event(), Event()) for scenario in ("resumedBetweenRequests", "resumePipe")
+}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -58,9 +63,14 @@ class Handler(BaseHTTPRequestHandler):
                 "resumedBetweenRequests": f"""
                     const load = endpoint => new Promise(resolve => {{ {xhr} }});
                     load('/videos').then(() => {{
-                        document.documentElement.dataset.awaitingSecond = 'yes';
-                        return load('/videos');
-                    }}).then(render);
+                        const request = new XMLHttpRequest();
+                        request.open('GET', '/gated-stream?test=resumedBetweenRequests');
+                        request.onprogress = event => {{
+                            document.documentElement.dataset.receivedBytes = event.loaded;
+                        }};
+                        request.onload = render;
+                        request.send();
+                    }});
                 """,
                 "waitForStream": """
                     (async () => {
@@ -88,12 +98,13 @@ class Handler(BaseHTTPRequestHandler):
                 """,
                 "resumePipe": """
                     (async () => {
-                        const response = await fetch('/chunks');
+                        const response = await fetch('/gated-stream?test=resumePipe');
                         let chunks = 0;
                         const sink = Object.freeze({
-                            write() {
+                            write(data) {
                                 if (this !== sink) throw new Error('Sink receiver changed');
-                                document.documentElement.dataset.pipeChunks = ++chunks;
+                                chunks += data.byteLength;
+                                document.documentElement.dataset.receivedBytes = chunks;
                             }
                         });
                         await response.body.pipeTo(new WritableStream(sink));
@@ -113,6 +124,26 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(html.encode(), "text/html; charset=utf-8")
         elif url.path == "/videos":
             self.respond(b'{"loaded":true}', "application/json", delay=1.2)
+        elif url.path == "/gated-stream":
+            middle, finish = stream_gates[parse_qs(url.query)["test"][0]]
+            chunk = b"x" * 65536
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(3 * len(chunk)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(chunk)
+            self.wfile.flush()
+            for gate in (middle, finish):
+                if not gate.wait(timeout=15):
+                    self.close_connection = True
+                    return
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        elif url.path == "/release-stream":
+            args = parse_qs(url.query)
+            stream_gates[args["test"][0]][int(args["gate"][0])].set()
+            self.respond(b"", "text/plain")
         elif url.path == "/stream-worker.js":
             self.respond(b"""
                 (async () => {
