@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from uuid import uuid4
 
 NOTICE = '> macOS 提示：本次安装包使用 ad-hoc 开发签名，尚未经过 Apple 公证；首次启动可能被 Gatekeeper 阻止。\n\n'
@@ -28,21 +29,29 @@ class Release:
         if release.get('immutable') or release['tag_name'] != tag:
             raise ValueError('The requested release cannot be replaced')
 
-    def tag_object(self):
-        return self.api(f'repos/{self.repo}/git/ref/tags/{self.tag}')['object']
+    def tag_references(self):
+        ref = f'refs/tags/{self.tag}'
+        peeled_ref = ref + '^{}'
+        # Read from the same Git remote used for the push. The REST response
+        # can still contain the old ref immediately after a successful push.
+        output = subprocess.check_output(
+            ['git', 'ls-remote', '--exit-code', 'origin', ref, peeled_ref], text=True, timeout=60
+        )
+        refs = {name: sha for sha, name in (line.split() for line in output.splitlines())}
+        return refs[ref], refs.get(peeled_ref, refs[ref])
 
-    def verify_tag(self, expected_ref=None):
-        git = f'repos/{self.repo}/git'
-        target = self.tag_object()
+    def verify_tag(self, expected_ref=None, *, previous_ref=None):
+        raw_sha, commit_sha = self.tag_references()
         if expected_ref is not None:
-            if target['sha'] != expected_ref:
+            if raw_sha != expected_ref:
                 raise RuntimeError(f'{self.tag} changed before the verified build could be promoted')
             return
-        for _ in range(8):
-            if target['type'] != 'tag':
+        for delay in (1, 2, 4, 8):
+            if commit_sha == self.expected_commit or raw_sha != previous_ref:
                 break
-            target = self.api(f'{git}/tags/{target["sha"]}')['object']
-        if target['type'] != 'commit' or target['sha'] != self.expected_commit:
+            time.sleep(delay)
+            raw_sha, commit_sha = self.tag_references()
+        if commit_sha != self.expected_commit:
             raise RuntimeError(f'{self.tag} no longer points to build commit {self.expected_commit}')
 
     def move_tag(self, previous, target):
@@ -150,7 +159,8 @@ def replace(release, files, notarized, previous_tag_sha=None):
         if previous_tag_sha:
             tag_move_attempted = True
             release.move_tag(previous_tag_sha, release.expected_commit)
-        release.verify_tag()  # Retain backups until the remote tag still matches after the swap.
+        # Retain backups until the remote tag still matches after the swap.
+        release.verify_tag(previous_ref=previous_tag_sha)
     except (Exception, KeyboardInterrupt):
         restored = True
         for name in reversed(touched):
@@ -171,7 +181,7 @@ def replace(release, files, notarized, previous_tag_sha=None):
         if restored and tag_move_attempted:
             try:
                 # The push may have succeeded even if the runner lost the response.
-                if release.tag_object()['sha'] == release.expected_commit:
+                if release.tag_references()[0] == release.expected_commit:
                     release.move_tag(release.expected_commit, previous_tag_sha)
             except Exception as error:
                 restored = False

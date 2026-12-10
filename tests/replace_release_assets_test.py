@@ -2,6 +2,7 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('replace_release_assets', ROOT / 'scripts/replace-release-assets.py')
@@ -27,13 +28,13 @@ class FakeRelease:
         self.tag_moves = []
         self.fail_when_moving_tag = False
 
-    def verify_tag(self, expected_ref=None):
+    def verify_tag(self, expected_ref=None, *, previous_ref=None):
         self.tag_checks += 1
         if self.tag_checks == self.moved_tag_at or self.tag_sha != (expected_ref or self.expected_commit):
             raise RuntimeError('tag moved away from expected build')
 
-    def tag_object(self):
-        return {'type': 'commit', 'sha': self.tag_sha}
+    def tag_references(self):
+        return self.tag_sha, self.tag_sha
 
     def move_tag(self, previous, target):
         if self.tag_sha != previous:
@@ -172,18 +173,26 @@ class ReplaceTests(unittest.TestCase):
 
     def test_remote_annotated_tag_resolves_to_build_commit(self):
         release = object.__new__(module.Release)
-        release.repo = 'test/repo'
         release.tag = 'v1.0.0'
         release.expected_commit = 'build-sha'
-        responses = {
-            'repos/test/repo/git/ref/tags/v1.0.0': {'object': {'type': 'tag', 'sha': 'tag-sha'}},
-            'repos/test/repo/git/tags/tag-sha': {'object': {'type': 'commit', 'sha': 'build-sha'}},
-        }
-        release.api = responses.__getitem__
-        release.verify_tag()
-        release.expected_commit = 'different-sha'
-        with self.assertRaisesRegex(RuntimeError, 'no longer points'):
+        output = 'tag-sha\trefs/tags/v1.0.0\nbuild-sha\trefs/tags/v1.0.0^{}\n'
+        with patch.object(module.subprocess, 'check_output', return_value=output):
+            release.verify_tag(expected_ref='tag-sha')
             release.verify_tag()
+            release.expected_commit = 'different-sha'
+            with self.assertRaisesRegex(RuntimeError, 'no longer points'):
+                release.verify_tag()
+
+    def test_existing_tag_value_is_rechecked_after_push(self):
+        release = object.__new__(module.Release)
+        release.tag = 'v1.0.0'
+        release.expected_commit = 'new-sha'
+        output = ['old-sha\trefs/tags/v1.0.0\n', 'new-sha\trefs/tags/v1.0.0\n']
+        with patch.object(module.subprocess, 'check_output', side_effect=output) as git, \
+                patch.object(module.time, 'sleep') as sleep:
+            release.verify_tag(previous_ref='old-sha')
+            self.assertEqual(git.call_count, 2)
+            sleep.assert_called_once_with(1)
 
 
 if __name__ == '__main__':
