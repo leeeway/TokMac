@@ -10,9 +10,12 @@ from urllib.parse import parse_qs, urlsplit
 
 stream_gates = {
     scenario: (Event(), Event())
-    for scenario in ("resumedBetweenRequests", "resumePipe", "waitForWorkerStream", "parallelWorkerReads")
+    for scenario in ("resumedBetweenRequests", "resumePipe", "waitForWorkerStream", "parallelWorkerReads",
+                     "workerStartsOwnRead")
 }
-worker_retry_loads = {scenario: count() for scenario in ("retryAfterWorkerCloses", "silentWorkerExit")}
+worker_retry_loads = {
+    scenario: count() for scenario in ("retryAfterWorkerCloses", "silentWorkerExit", "workerHeartbeatAfterClose")
+}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -57,10 +60,23 @@ class Handler(BaseHTTPRequestHandler):
                         if (event.data === 'done') {
                             if (test === 'stopAfterWorkerEnds') worker.terminate();
                             onDone();
-                        } else {
-                            document.documentElement.dataset.receivedBytes = event.data;
+                        } else if (event.data?.type === 'progress') {
+                            document.documentElement.dataset.receivedBytes = event.data.loaded;
                         }
                     };
+                };
+            """
+            parallel_worker = """
+                const readTogether = test => {
+                    const worker = new Worker('/stream-worker.js?test=' + test);
+                    let completedJobs = 0;
+                    worker.onmessage = ({data}) => {
+                        if (data !== 'done') return;
+                        document.documentElement.dataset.completedJobs = ++completedJobs;
+                        if (completedJobs === 2) render();
+                    };
+                    if (test === 'parallelWorkerReads') worker.postMessage('/gated-stream?test=' + test);
+                    worker.postMessage('/fast-worker-response');
                 };
             """
             scripts = {
@@ -120,16 +136,13 @@ class Handler(BaseHTTPRequestHandler):
                 "stopAfterWorkerEnds": worker + "readInWorker('stopAfterWorkerEnds', () => {});",
                 "retryAfterWorkerCloses": worker + "readInWorker('retryAfterWorkerCloses', () => {});",
                 "silentWorkerExit": "new Worker('/stream-worker.js?test=silentWorkerExit');",
-                "parallelWorkerReads": """
-                    const worker = new Worker('/stream-worker.js?test=parallelWorkerReads');
-                    let completedJobs = 0;
-                    worker.onmessage = ({data}) => {
-                        if (data !== 'done') return;
-                        document.documentElement.dataset.completedJobs = ++completedJobs;
-                        if (completedJobs === 2) render();
-                    };
-                    worker.postMessage('/gated-stream?test=parallelWorkerReads');
-                    worker.postMessage('/fast-worker-response');
+                "parallelWorkerReads": parallel_worker + "readTogether('parallelWorkerReads');",
+                "workerStartsOwnRead": parallel_worker + "readTogether('workerStartsOwnRead');",
+                "workerHeartbeatAfterClose": """
+                    new Worker('/stream-worker.js?test=silentWorkerExit');
+                    const worker = new Worker('/stream-worker.js?test=heartbeat');
+                    let heartbeats = 0;
+                    worker.onmessage = () => document.documentElement.dataset.heartbeats = ++heartbeats;
                 """,
             }
             if scenario in worker_retry_loads and next(worker_retry_loads[scenario]):
@@ -172,13 +185,26 @@ class Handler(BaseHTTPRequestHandler):
             if test == "silentWorkerExit":
                 self.respond(b"close();", "text/javascript")
                 return
-            if test == "parallelWorkerReads":
+            if test == "heartbeat":
                 self.respond(b"""
-                    addEventListener('message', async ({data}) => {
-                        const response = await fetch(data);
+                    let sequence = 0;
+                    setInterval(() => {
+                        postMessage({type: 'heartbeat', sequence: ++sequence});
+                        postMessage(sequence);
+                        postMessage({type: 'progress', loaded: 1});
+                    }, 170);
+                    """, "text/javascript")
+                return
+            if test in ("parallelWorkerReads", "workerStartsOwnRead"):
+                self.respond(b"""
+                    const read = async endpoint => {
+                        const response = await fetch(endpoint);
                         await response.arrayBuffer();
                         postMessage('done');
-                    });
+                    };
+                    const test = new URLSearchParams(location.search).get('test');
+                    if (test === 'workerStartsOwnRead') read('/gated-stream?test=' + test);
+                    addEventListener('message', ({data}) => read(data));
                     """, "text/javascript")
                 return
             self.respond(b"""
@@ -190,7 +216,7 @@ class Handler(BaseHTTPRequestHandler):
                     let received = 0;
                     for (let chunk; !(chunk = await reader.read()).done;) {
                         received += chunk.value.byteLength;
-                        if (test === 'waitForWorkerStream') postMessage(received);
+                        if (test === 'waitForWorkerStream') postMessage({type: 'progress', loaded: received});
                     }
                     postMessage('done');
                     if (test !== 'stopAfterWorkerEnds') close();

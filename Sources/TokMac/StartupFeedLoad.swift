@@ -16,6 +16,10 @@ final class StartupFeedLoad {
         case requestRejected, navigationError, serverError, blankPage, webProcessTerminated
     }
 
+    private enum Interruption {
+        case cancelled, processTerminated
+    }
+
     private struct Attempt {
         let navigation: WKNavigation
         let isRetry: Bool
@@ -27,13 +31,17 @@ final class StartupFeedLoad {
         var waitingForRequests = false
         var waitingOnlyForWorkers = false
         var didRetryProbe = false
-        var interrupted = false
+        var interruption: Interruption?
     }
 
     private struct Replacement {
         let previous: WKNavigation
         var previousProcessError = false
-        var deferredProcessExit = false
+    }
+
+    private struct ProcessCheck {
+        let id = UUID()
+        let confirm: () -> Void
     }
 
     private let webView: WKWebView
@@ -46,7 +54,8 @@ final class StartupFeedLoad {
     private let logger = Logger(subsystem: "cn.leeeway.TokMac", category: "startup")
     private var attempt: Attempt?
     private var replacement: Replacement?
-    private var processCheckID: UUID?
+    private var processCheck: ProcessCheck?
+    private var deferredProcessExit: (() -> Void)?
     private var exhausted = false
     private var status: Status?
     private var progressObservation: NSKeyValueObservation?
@@ -90,7 +99,7 @@ final class StartupFeedLoad {
 
     func cancel() {
         replacement = nil
-        processCheckID = nil
+        processCheck = nil
         finish()
     }
 
@@ -113,7 +122,7 @@ final class StartupFeedLoad {
         guard let navigation, attempt?.navigation === navigation else { return }
         navigationCommitted(navigation)
         attempt?.documentFinished = true
-        attempt?.interrupted = false
+        attempt?.interruption = nil
         recordProgress()
         scheduleProbe(for: navigation, after: contentGracePeriod)
     }
@@ -122,7 +131,7 @@ final class StartupFeedLoad {
         guard let navigation, attempt?.navigation === navigation else { return }
         attempt?.documentCommitted = true
         // A new commit proves the replacement survived a provisional exit notification.
-        replacement?.deferredProcessExit = false
+        deferredProcessExit = nil
     }
 
     func navigationFailed(_ navigation: WKNavigation?, error: Error) {
@@ -130,13 +139,13 @@ final class StartupFeedLoad {
         let processError = (error as? WKError)?.code == .webContentProcessTerminated
         if exhausted {
             if processError && attempt?.navigation === navigation {
-                processCheckID = nil
-                clearAttempt()
+                if let confirm = processCheck?.confirm { confirm() }
+                else { clearAttempt() }
             }
             return
         }
         if replacement?.previous === navigation && processError {
-            if replacement?.deferredProcessExit == true { replacement?.deferredProcessExit = false }
+            if deferredProcessExit != nil { deferredProcessExit = nil }
             else { replacement?.previousProcessError = true }
             return
         }
@@ -144,13 +153,12 @@ final class StartupFeedLoad {
         if processError || (error as? URLError)?.code == .cancelled {
             // A replacement navigation or an explicit user action can still cancel startup.
             // Keep the budget until then so the process delegate can finish this attempt.
-            self.attempt?.interrupted = true
+            attempt?.interruption = processError ? .processTerminated : .cancelled
             probeID = nil
             contentCheck?.cancel()
             contentCheck = nil
-            if replacement?.deferredProcessExit == true || (processError && processCheckID != nil) {
-                fail(navigation, reason: .webProcessTerminated)
-            }
+            if let confirm = deferredProcessExit { confirm() }
+            else if processError { processCheck?.confirm() }
             return
         }
         fail(navigation, reason: .navigationError)
@@ -162,59 +170,64 @@ final class StartupFeedLoad {
         return true
     }
 
-    func processTerminated(reloadIfNeeded: @escaping () -> Void = {}) -> Bool {
-        // Keep watching a live retry even after its automatic retry budget is spent.
+    func processTerminated(onConfirmedExit: @escaping () -> Void = {}, reloadIfNeeded: @escaping () -> Void = {}) -> Bool {
+        let confirm: () -> Void = { [weak self] in
+            self?.confirmDocumentExit(onConfirmedExit: onConfirmedExit, reloadIfNeeded: reloadIfNeeded)
+        }
         if exhausted {
-            if attempt != nil { checkDocumentProcess(reloadIfNeeded: reloadIfNeeded) }
+            // Keep watching a live retry even after its automatic retry budget is spent.
+            if attempt != nil { checkDocumentProcess(confirm: confirm) }
             return true
         }
-        guard let attempt else {
-            // The notification can arrive after the user has switched documents.
-            guard webView.url != nil else { return false }
-            checkDocumentProcess(reloadIfNeeded: reloadIfNeeded)
-            return true
-        }
-        guard !attempt.interrupted, let replacement else {
-            fail(attempt.navigation, reason: .webProcessTerminated)
-            return true
-        }
-        if !attempt.documentCommitted {
-            if webView.isLoading {
-                self.replacement?.deferredProcessExit = !replacement.previousProcessError
-                self.replacement?.previousProcessError = false
+        if let attempt {
+            if attempt.interruption == .processTerminated || (!attempt.documentCommitted && attempt.interruption == .cancelled) {
+                confirm()
+            } else if !attempt.documentCommitted && webView.isLoading {
+                // A provisional load can still replace the document that produced this notification.
+                if replacement?.previousProcessError == true {
+                    replacement?.previousProcessError = false
+                } else {
+                    deferredProcessExit = confirm
+                }
             } else {
-                fail(attempt.navigation, reason: .webProcessTerminated)
+                checkDocumentProcess(confirm: confirm)
             }
         } else {
-            checkDocumentProcess(reloadIfNeeded: reloadIfNeeded)
+            // The notification can arrive after the user has switched documents.
+            guard webView.url != nil else { return false }
+            checkDocumentProcess(confirm: confirm)
         }
         return true
     }
 
-    private func checkDocumentProcess(reloadIfNeeded: @escaping () -> Void) {
-        let id = UUID()
-        processCheckID = id
-        // This callback carries no navigation. A live committed document can
-        // still answer from its isolated world, even after startup reports ready.
+    private func checkDocumentProcess(confirm: @escaping () -> Void) {
+        let check = ProcessCheck(confirm: confirm)
+        processCheck = check
+        // A live document can answer from its isolated world even after startup reports ready.
         webView.evaluateJavaScript("globalThis.tokMacDocumentLoaded === true", in: nil, in: .defaultClient) { [weak self] result in
-            guard let self, processCheckID == id else { return }
-            processCheckID = nil
+            guard let self, processCheck?.id == check.id else { return }
+            processCheck = nil
             if case .success(let value) = result, value as? Bool == true { return }
-            replacement = nil
-            if exhausted {
-                clearAttempt()
-            } else if let navigation = attempt?.navigation {
-                fail(navigation, reason: .webProcessTerminated)
-            } else {
-                reloadIfNeeded()
-            }
+            check.confirm()
+        }
+    }
+
+    private func confirmDocumentExit(onConfirmedExit: () -> Void, reloadIfNeeded: () -> Void) {
+        processCheck = nil
+        deferredProcessExit = nil
+        replacement = nil
+        onConfirmedExit()
+        if exhausted {
+            clearAttempt()
+        } else if let navigation = attempt?.navigation {
+            fail(navigation, reason: .webProcessTerminated)
+        } else {
+            reloadIfNeeded()
         }
     }
 
     private func resolveDeferredProcessExit() {
-        guard replacement?.deferredProcessExit == true, !webView.isLoading,
-              let navigation = attempt?.navigation else { return }
-        fail(navigation, reason: .webProcessTerminated)
+        if !webView.isLoading { deferredProcessExit?() }
     }
 
     private func load(isRetry: Bool, replacedNavigation: WKNavigation? = nil) {
@@ -264,7 +277,7 @@ final class StartupFeedLoad {
     }
 
     private func checkPage(for navigation: WKNavigation) {
-        guard let attempt, attempt.navigation === navigation, !attempt.interrupted else { return }
+        guard let attempt, attempt.navigation === navigation, attempt.interruption == nil else { return }
         guard attempt.documentCommitted || attempt.documentFinished else {
             scheduleProbe(for: navigation, after: probeInterval)
             return
@@ -339,6 +352,7 @@ final class StartupFeedLoad {
 
     private func clearAttempt() {
         attempt = nil
+        deferredProcessExit = nil
         cancelChecks()
     }
 
@@ -352,7 +366,8 @@ final class StartupFeedLoad {
 
     private func fail(_ navigation: WKNavigation, reason: Failure) {
         guard let attempt, attempt.navigation === navigation else { return }
-        processCheckID = nil
+        processCheck = nil
+        deferredProcessExit = nil
         // A live document can still render after the retry budget runs out.
         if attempt.isRetry && (attempt.documentCommitted || attempt.documentFinished) && reason != .webProcessTerminated {
             cancelChecks()
@@ -438,16 +453,20 @@ final class StartupFeedLoad {
                     construct(target, args, newTarget) {
                         const worker = Reflect.construct(target, args, newTarget);
                         if (tracking) {
-                            const state = { pending: false, jobs: 0 };
+                            // A worker can start reading before the page sends its first job.
+                            const state = { pending: false, jobs: 1, loaded: 0 };
                             workers.set(worker, state);
                             setPending(state, true);
-                            worker.addEventListener('message', event => {
-                                if (!event.isTrusted) return;
-                                if (event.data === 'done') {
-                                    // A completion can cover one job while another is reading.
-                                    state.jobs = Math.max(0, state.jobs - 1);
+                            worker.addEventListener('message', ({isTrusted, data}) => {
+                                if (!tracking || !isTrusted) return;
+                                if (data === 'done' && state.jobs > 0) {
+                                    state.jobs--;
+                                    if (state.jobs === 0) state.loaded = 0;
                                     setPending(state, state.jobs > 0, true);
-                                } else {
+                                } else if (data?.type === 'progress' && Number.isFinite(data.loaded) && data.loaded > state.loaded) {
+                                    // Heartbeats and repeated reports do not advance the stream.
+                                    state.loaded = data.loaded;
+                                    if (state.jobs === 0) state.jobs = 1;
                                     setPending(state, true, true);
                                 }
                             }, {signal: listeners.signal});

@@ -14,15 +14,17 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
         case latePreviousExit, latePreviousExitAfterCommit, exitBeforeOldNavigationError, latePreviousExitAfterReady
         case cancelBeforeProcessExit, exitFromRecoveredPage
         case silentWorkerExit, parallelWorkerReads, latePreviousExitAfterFailure, latePreviousExitAfterSwitch
+        case workerHeartbeatAfterClose, workerStartsOwnRead, latePreviousExitAfterRestart
 
         var expectedRequests: Int {
             switch self {
+            case .latePreviousExitAfterRestart: return 3
             case .retryNetworkError, .retryEmptyPage, .stopAfterRetry, .stopAfterTwoBlankPages,
                  .retryAfterSlowBlankProbe, .stopAfterWebProcessExit, .recoverVideoAfterFailure,
                  .exitAfterBlankRecheck, .exitDuringBlankRecheck, .latePreviousExit, .latePreviousExitAfterCommit,
                  .exitBeforeOldNavigationError, .latePreviousExitAfterReady, .cancelBeforeProcessExit, .exitFromRecoveredPage,
                  .stopAfterWorkerEnds, .retryAfterWorkerCloses, .silentWorkerExit,
-                 .latePreviousExitAfterFailure, .latePreviousExitAfterSwitch:
+                 .latePreviousExitAfterFailure, .latePreviousExitAfterSwitch, .workerHeartbeatAfterClose:
                 return 2
             default:
                 return 1
@@ -33,7 +35,7 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
             switch self {
             case .waitForFetchBody, .waitForXHR, .resumedBetweenRequests, .waitForStream, .waitForStreamIterator,
                  .resumePipe, .waitForWorkerStream, .stopAfterWorkerEnds, .retryAfterWorkerCloses,
-                 .silentWorkerExit, .parallelWorkerReads: return true
+                 .silentWorkerExit, .parallelWorkerReads, .workerHeartbeatAfterClose, .workerStartsOwnRead: return true
             default: return false
             }
         }
@@ -52,13 +54,14 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
             case .retryAfterSlowBlankProbe, .exitAfterBlankRecheck, .exitDuringBlankRecheck,
                  .latePreviousExit, .latePreviousExitAfterCommit, .exitBeforeOldNavigationError,
                  .latePreviousExitAfterReady, .cancelBeforeProcessExit, .exitFromRecoveredPage,
-                 .latePreviousExitAfterSwitch: return true
+                 .latePreviousExitAfterSwitch, .latePreviousExitAfterRestart: return true
             default: return false
             }
         }
 
         var idleTimeout: TimeInterval {
-            if usesGatedStream || self == .silentWorkerExit || self == .parallelWorkerReads { return 0.8 }
+            if self == .workerHeartbeatAfterClose { return 1.5 }
+            if usesGatedStream || usesManualWorkerReload || checksParallelWorkers { return 0.8 }
             return self == .stalledThenResumed || self == .recoverAfterProbeErrors ? 0.4 : 30
         }
 
@@ -67,12 +70,15 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
         }
 
         var recoversVideoAfterFailure: Bool { self == .recoverVideoAfterFailure || self == .latePreviousExitAfterFailure }
+        var usesManualWorkerReload: Bool { self == .silentWorkerExit || self == .workerHeartbeatAfterClose }
+        var checksParallelWorkers: Bool { self == .parallelWorkerReads || self == .workerStartsOwnRead }
 
         var expectsReadyRetry: Bool {
             switch self {
             case .latePreviousExit, .latePreviousExitAfterCommit, .exitBeforeOldNavigationError,
                  .latePreviousExitAfterReady, .exitFromRecoveredPage, .retryAfterWorkerCloses,
-                 .silentWorkerExit, .latePreviousExitAfterSwitch: return true
+                 .silentWorkerExit, .latePreviousExitAfterSwitch, .workerHeartbeatAfterClose,
+                 .latePreviousExitAfterRestart: return true
             default: return false
             }
         }
@@ -95,6 +101,7 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
     private var clearedBetweenRequests = false
     private var receivedStreamBytes = 0
     private var fallbackReloads = 0
+    private var confirmedProcessExits = 0
     private var manualReloadRequested = false
     private var releasedParallelStream = false
     private var status: StartupFeedLoad.Status?
@@ -125,14 +132,21 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
             resumeStalledResponse = nil
             resume?()
         }
-        if status == .workerStatusUnknown, scenario == .silentWorkerExit, requests == 1 {
+        if status == .workerStatusUnknown, scenario.usesManualWorkerReload, requests == 1 {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                 guard let self else { return }
                 guard self.status == .workerStatusUnknown, requests == 1 else {
                     fail("Quiet worker exit did not settle on the manual recovery prompt")
                 }
-                manualReloadRequested = true
-                feed.start()
+                if scenario == .workerHeartbeatAfterClose {
+                    webView.evaluateJavaScript("Number(document.documentElement.dataset.heartbeats || 0)") { [weak self] result, _ in
+                        guard let self else { return }
+                        guard let count = result as? Int, count > 2 else { fail("Worker heartbeats were not observed") }
+                        reloadFromWorkerPrompt()
+                    }
+                } else {
+                    reloadFromWorkerPrompt()
+                }
             }
         }
         guard status == .failed else { return }
@@ -152,6 +166,11 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
         } else {
             verify(after: 0.6)
         }
+    }
+
+    private func reloadFromWorkerPrompt() {
+        manualReloadRequested = true
+        feed.start()
     }
 
     init(scenario: Scenario, port: String, onSuccess: @escaping () -> Void) {
@@ -220,7 +239,8 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
         }
         let data = Data("<!doctype html><html><body>\(html)</body></html>".utf8)
         let response = URLResponse(url: url, mimeType: "text/html", expectedContentLength: data.count, textEncodingName: "utf-8")
-        if requests == 2 && (scenario == .latePreviousExit || scenario == .cancelBeforeProcessExit) {
+        if (requests == 2 && (scenario == .latePreviousExit || scenario == .cancelBeforeProcessExit)) ||
+            (requests == 3 && scenario == .latePreviousExitAfterRestart) {
             deliverProvisionalRetry(task, response: response, data: data)
             return
         }
@@ -241,7 +261,7 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
                 slowTask = nil
                 task.didFailWithError(URLError(.cancelled))
             } else {
-                guard feed.processTerminated() else { fail("Late exit escaped startup recovery") }
+                reportAmbiguousExit()
                 slowTask = nil
                 task.didReceive(response)
                 task.didReceive(data)
@@ -299,7 +319,7 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
         if scenario.usesHTTP {
             requests += 1
             if requests > scenario.expectedRequests { fail("Unexpected request while data was loading") }
-            if scenario == .silentWorkerExit, requests == 2, !manualReloadRequested {
+            if scenario.usesManualWorkerReload, requests == 2, !manualReloadRequested {
                 fail("Unknown worker status caused an automatic reload")
             }
         }
@@ -347,9 +367,12 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
             let error = WKError(.webContentProcessTerminated)
             feed.navigationFailed(navigation, error: error)
             guard feed.processTerminated() else { fail("Startup process exit escaped its retry limit") }
+        } else if scenario == .latePreviousExitAfterRestart {
+            if requests == 3 { reportAmbiguousExit() }
+            waitForRecoveredFeed(until: ProcessInfo.processInfo.systemUptime + 8)
         } else if scenario.usesGatedStream {
             checkGatedStream(until: ProcessInfo.processInfo.systemUptime + 12)
-        } else if scenario == .parallelWorkerReads {
+        } else if scenario.checksParallelWorkers {
             checkParallelWorker(until: ProcessInfo.processInfo.systemUptime + 12)
         } else if scenario == .stalledThenResumed || (scenario.expectsReadyRetry && requests == scenario.expectedRequests) {
             waitForRecoveredFeed(until: ProcessInfo.processInfo.systemUptime + 8)
@@ -367,6 +390,8 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
             } else if scenario == .latePreviousExitAfterSwitch {
                 feed.cancel()
                 webView.load(URLRequest(url: URL(string: "tokmac-test://fixture/following")!))
+            } else if scenario == .latePreviousExitAfterRestart, requests == 2 {
+                feed.start()
             } else if scenario == .exitFromRecoveredPage {
                 // Simulate the live document marker disappearing on a real exit.
                 webView.evaluateJavaScript("delete globalThis.tokMacDocumentLoaded", in: nil, in: .defaultClient) { [weak self] result in
@@ -378,8 +403,11 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
                         self.fallbackReloads += 1
                         self.verify(after: 0.3)
                     }
-                    guard feed.processTerminated(reloadIfNeeded: reload),
-                          feed.processTerminated(reloadIfNeeded: reload) else { fail("Exit was not checked against the replacement") }
+                    let confirmed = { self.confirmedProcessExits += 1 }
+                    guard feed.processTerminated(onConfirmedExit: confirmed, reloadIfNeeded: reload),
+                          feed.processTerminated(onConfirmedExit: confirmed, reloadIfNeeded: reload) else {
+                        fail("Exit was not checked against the replacement")
+                    }
                 }
             } else {
                 verify(after: 0)
@@ -395,7 +423,8 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
 
     private func reportAmbiguousExit() {
         let reload: () -> Void = { [self] in fail("A previous process exit reached the generic reload") }
-        if !feed.processTerminated(reloadIfNeeded: reload) { reload() }
+        let confirmed: () -> Void = { [self] in fail("A previous process exit reached download cancellation") }
+        if !feed.processTerminated(onConfirmedExit: confirmed, reloadIfNeeded: reload) { reload() }
     }
 
     private func verifyLatePreviousExit() {
@@ -541,8 +570,8 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
             if scenario.expectsReadyRetry, status != nil || feed.isManagingStartup {
                 fail("The startup retry did not reach ready")
             }
-            if scenario == .exitFromRecoveredPage, fallbackReloads != 1 {
-                fail("The current process exit did not request exactly one generic reload")
+            if scenario == .exitFromRecoveredPage, fallbackReloads != 1 || confirmedProcessExits != 1 {
+                fail("The current process exit did not confirm cleanup and request one generic reload")
             }
             feed.cancel()
             webView.stopLoading()

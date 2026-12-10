@@ -516,12 +516,20 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
     // MARK: - WKNavigationDelegate (Downloads & Navigation)
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         guard webView === self.webView else { return }
-        pendingWatchLaterDetails = nil
-        if downloadID != nil && !isCommittingDownload {
-            cancelDownload()
-            showDownloadHUD().showError(message: "网页进程已退出，视频下载已取消")
+        let affectedDownload = downloadID
+        let affectedDetails = pendingWatchLaterDetails?.0
+        let confirmExit = { [weak self] in
+            guard let self else { return }
+            if let affectedDetails, pendingWatchLaterDetails?.0 === affectedDetails {
+                pendingWatchLaterDetails = nil
+            }
+            if let affectedDownload, downloadID == affectedDownload, !isCommittingDownload {
+                cancelDownload()
+                showDownloadHUD().showError(message: "网页进程已退出，视频下载已取消")
+            }
         }
-        if startupFeed.processTerminated(reloadIfNeeded: { [weak self] in self?.recoverWebPage() }) { return }
+        if startupFeed.processTerminated(onConfirmedExit: confirmExit, reloadIfNeeded: { [weak self] in self?.recoverWebPage() }) { return }
+        confirmExit()
         recoverWebPage()
     }
 
