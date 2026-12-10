@@ -10,9 +10,9 @@ from urllib.parse import parse_qs, urlsplit
 
 stream_gates = {
     scenario: (Event(), Event())
-    for scenario in ("resumedBetweenRequests", "resumePipe", "waitForWorkerStream")
+    for scenario in ("resumedBetweenRequests", "resumePipe", "waitForWorkerStream", "parallelWorkerReads")
 }
-self_closing_worker_loads = count()
+worker_retry_loads = {scenario: count() for scenario in ("retryAfterWorkerCloses", "silentWorkerExit")}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -119,8 +119,20 @@ class Handler(BaseHTTPRequestHandler):
                 "waitForWorkerStream": worker + "readInWorker('waitForWorkerStream', render);",
                 "stopAfterWorkerEnds": worker + "readInWorker('stopAfterWorkerEnds', () => {});",
                 "retryAfterWorkerCloses": worker + "readInWorker('retryAfterWorkerCloses', () => {});",
+                "silentWorkerExit": "new Worker('/stream-worker.js?test=silentWorkerExit');",
+                "parallelWorkerReads": """
+                    const worker = new Worker('/stream-worker.js?test=parallelWorkerReads');
+                    let completedJobs = 0;
+                    worker.onmessage = ({data}) => {
+                        if (data !== 'done') return;
+                        document.documentElement.dataset.completedJobs = ++completedJobs;
+                        if (completedJobs === 2) render();
+                    };
+                    worker.postMessage('/gated-stream?test=parallelWorkerReads');
+                    worker.postMessage('/fast-worker-response');
+                """,
             }
-            if scenario == "retryAfterWorkerCloses" and next(self_closing_worker_loads):
+            if scenario in worker_retry_loads and next(worker_retry_loads[scenario]):
                 self.respond(b"""<article><img width="320" height="180"
                     src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1' height='1'/%3E"></article>""",
                     "text/html; charset=utf-8")
@@ -156,6 +168,19 @@ class Handler(BaseHTTPRequestHandler):
             stream_gates[args["test"][0]][int(args["gate"][0])].set()
             self.respond(b"", "text/plain")
         elif url.path == "/stream-worker.js":
+            test = parse_qs(url.query)["test"][0]
+            if test == "silentWorkerExit":
+                self.respond(b"close();", "text/javascript")
+                return
+            if test == "parallelWorkerReads":
+                self.respond(b"""
+                    addEventListener('message', async ({data}) => {
+                        const response = await fetch(data);
+                        await response.arrayBuffer();
+                        postMessage('done');
+                    });
+                    """, "text/javascript")
+                return
             self.respond(b"""
                 (async () => {
                     const test = new URLSearchParams(location.search).get('test');
@@ -171,6 +196,8 @@ class Handler(BaseHTTPRequestHandler):
                     if (test !== 'stopAfterWorkerEnds') close();
                 })();
                 """, "text/javascript")
+        elif url.path == "/fast-worker-response":
+            self.respond(b"Complete", "text/plain")
         elif url.path == "/chunks":
             chunk = b"x" * 1024
             self.send_response(200)

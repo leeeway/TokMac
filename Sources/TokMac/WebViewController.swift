@@ -270,7 +270,15 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
         startupStatusView = nil
         guard let status else { return }
 
-        let message = status == .stalled ? "首页推荐长时间没有加载进展，可继续等待或重新加载。" : "首页推荐加载失败，请检查网络。"
+        let message: String
+        switch status {
+        case .stalled:
+            message = "首页推荐长时间没有加载进展，可继续等待或重新加载。"
+        case .workerStatusUnknown:
+            message = "后台读取状态暂时无法确认。首页仍空白时，可点「重新加载」。"
+        case .failed:
+            message = "首页推荐加载失败，请检查网络。"
+        }
         let label = NSTextField(wrappingLabelWithString: message)
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let retry = NSButton(title: "重新加载", target: self, action: #selector(reloadStartupFeed))

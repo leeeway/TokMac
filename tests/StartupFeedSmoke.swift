@@ -13,6 +13,7 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
         case resumePipe, recoverAfterProbeErrors, waitForWorkerStream, stopAfterWorkerEnds, retryAfterWorkerCloses
         case latePreviousExit, latePreviousExitAfterCommit, exitBeforeOldNavigationError, latePreviousExitAfterReady
         case cancelBeforeProcessExit, exitFromRecoveredPage
+        case silentWorkerExit, parallelWorkerReads, latePreviousExitAfterFailure, latePreviousExitAfterSwitch
 
         var expectedRequests: Int {
             switch self {
@@ -20,7 +21,8 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
                  .retryAfterSlowBlankProbe, .stopAfterWebProcessExit, .recoverVideoAfterFailure,
                  .exitAfterBlankRecheck, .exitDuringBlankRecheck, .latePreviousExit, .latePreviousExitAfterCommit,
                  .exitBeforeOldNavigationError, .latePreviousExitAfterReady, .cancelBeforeProcessExit, .exitFromRecoveredPage,
-                 .stopAfterWorkerEnds, .retryAfterWorkerCloses:
+                 .stopAfterWorkerEnds, .retryAfterWorkerCloses, .silentWorkerExit,
+                 .latePreviousExitAfterFailure, .latePreviousExitAfterSwitch:
                 return 2
             default:
                 return 1
@@ -30,7 +32,8 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
         var usesHTTP: Bool {
             switch self {
             case .waitForFetchBody, .waitForXHR, .resumedBetweenRequests, .waitForStream, .waitForStreamIterator,
-                 .resumePipe, .waitForWorkerStream, .stopAfterWorkerEnds, .retryAfterWorkerCloses: return true
+                 .resumePipe, .waitForWorkerStream, .stopAfterWorkerEnds, .retryAfterWorkerCloses,
+                 .silentWorkerExit, .parallelWorkerReads: return true
             default: return false
             }
         }
@@ -38,7 +41,8 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
         var expectsFailure: Bool {
             switch self {
             case .stopAfterRetry, .stopAfterTwoBlankPages, .stopAfterWebProcessExit, .recoverVideoAfterFailure,
-                 .exitAfterBlankRecheck, .exitDuringBlankRecheck, .cancelBeforeProcessExit, .stopAfterWorkerEnds: return true
+                 .exitAfterBlankRecheck, .exitDuringBlankRecheck, .cancelBeforeProcessExit, .stopAfterWorkerEnds,
+                 .latePreviousExitAfterFailure: return true
             default: return false
             }
         }
@@ -47,13 +51,14 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
             switch self {
             case .retryAfterSlowBlankProbe, .exitAfterBlankRecheck, .exitDuringBlankRecheck,
                  .latePreviousExit, .latePreviousExitAfterCommit, .exitBeforeOldNavigationError,
-                 .latePreviousExitAfterReady, .cancelBeforeProcessExit, .exitFromRecoveredPage: return true
+                 .latePreviousExitAfterReady, .cancelBeforeProcessExit, .exitFromRecoveredPage,
+                 .latePreviousExitAfterSwitch: return true
             default: return false
             }
         }
 
         var idleTimeout: TimeInterval {
-            if usesGatedStream { return 0.8 }
+            if usesGatedStream || self == .silentWorkerExit || self == .parallelWorkerReads { return 0.8 }
             return self == .stalledThenResumed || self == .recoverAfterProbeErrors ? 0.4 : 30
         }
 
@@ -61,10 +66,13 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
             self == .resumedBetweenRequests || self == .resumePipe || self == .waitForWorkerStream
         }
 
+        var recoversVideoAfterFailure: Bool { self == .recoverVideoAfterFailure || self == .latePreviousExitAfterFailure }
+
         var expectsReadyRetry: Bool {
             switch self {
             case .latePreviousExit, .latePreviousExitAfterCommit, .exitBeforeOldNavigationError,
-                 .latePreviousExitAfterReady, .exitFromRecoveredPage, .retryAfterWorkerCloses: return true
+                 .latePreviousExitAfterReady, .exitFromRecoveredPage, .retryAfterWorkerCloses,
+                 .silentWorkerExit, .latePreviousExitAfterSwitch: return true
             default: return false
             }
         }
@@ -87,6 +95,8 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
     private var clearedBetweenRequests = false
     private var receivedStreamBytes = 0
     private var fallbackReloads = 0
+    private var manualReloadRequested = false
+    private var releasedParallelStream = false
     private var status: StartupFeedLoad.Status?
 
     private lazy var webView: WKWebView = {
@@ -115,6 +125,16 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
             resumeStalledResponse = nil
             resume?()
         }
+        if status == .workerStatusUnknown, scenario == .silentWorkerExit, requests == 1 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self else { return }
+                guard self.status == .workerStatusUnknown, requests == 1 else {
+                    fail("Quiet worker exit did not settle on the manual recovery prompt")
+                }
+                manualReloadRequested = true
+                feed.start()
+            }
+        }
         guard status == .failed else { return }
         failures += 1
         if scenario == .stopAfterTwoBlankPages || scenario == .stopAfterWebProcessExit ||
@@ -123,7 +143,11 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
                 fail("Late process exit escaped the exhausted startup's retry limit")
             }
         }
-        if scenario == .recoverVideoAfterFailure {
+        if scenario.recoversVideoAfterFailure {
+            if scenario == .latePreviousExitAfterFailure {
+                reportAmbiguousExit()
+                feed.navigationFailed(initialNavigation, error: WKError(.webContentProcessTerminated))
+            }
             reportLateVideoReadiness()
         } else {
             verify(after: 0.6)
@@ -151,7 +175,7 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
             }
         }
         let blank = scenario == .stopAfterTwoBlankPages || scenario == .exitDuringBlankRecheck ||
-            scenario == .recoverVideoAfterFailure ||
+            scenario.recoversVideoAfterFailure ||
             (url.path == "/foryou" && requests == 1 &&
                 (scenario == .retryEmptyPage || scenario == .followUserNavigation || scenario.timesOutFirstProbe))
         let html: String
@@ -275,6 +299,9 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
         if scenario.usesHTTP {
             requests += 1
             if requests > scenario.expectedRequests { fail("Unexpected request while data was loading") }
+            if scenario == .silentWorkerExit, requests == 2, !manualReloadRequested {
+                fail("Unknown worker status caused an automatic reload")
+            }
         }
     }
 
@@ -287,6 +314,8 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
         feed.navigationFinished(navigation)
         if scenario == .followUserNavigation, webView.url?.path == "/foryou" {
             webView.load(URLRequest(url: URL(string: "tokmac-test://fixture/following")!))
+        } else if scenario == .latePreviousExitAfterSwitch, webView.url?.path == "/following" {
+            verifyLatePreviousExit()
         } else if scenario == .recoverAfterProbeErrors {
             recoverAfterProbeErrors()
         } else if scenario == .keepPageWithSlowProbe {
@@ -320,6 +349,8 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
             guard feed.processTerminated() else { fail("Startup process exit escaped its retry limit") }
         } else if scenario.usesGatedStream {
             checkGatedStream(until: ProcessInfo.processInfo.systemUptime + 12)
+        } else if scenario == .parallelWorkerReads {
+            checkParallelWorker(until: ProcessInfo.processInfo.systemUptime + 12)
         } else if scenario == .stalledThenResumed || (scenario.expectsReadyRetry && requests == scenario.expectedRequests) {
             waitForRecoveredFeed(until: ProcessInfo.processInfo.systemUptime + 8)
         } else if scenario.usesHTTP {
@@ -332,11 +363,10 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
     private func waitForRecoveredFeed(until deadline: TimeInterval) {
         if !feed.isManagingStartup && status == nil {
             if scenario == .latePreviousExitAfterReady {
-                reportAmbiguousExit()
-                feed.navigationFailed(initialNavigation, error: WKError(.webContentProcessTerminated))
-                webView.evaluateJavaScript("true", in: nil, in: .defaultClient) { [weak self] _ in
-                    self?.verify(after: 0)
-                }
+                verifyLatePreviousExit()
+            } else if scenario == .latePreviousExitAfterSwitch {
+                feed.cancel()
+                webView.load(URLRequest(url: URL(string: "tokmac-test://fixture/following")!))
             } else if scenario == .exitFromRecoveredPage {
                 // Simulate the live document marker disappearing on a real exit.
                 webView.evaluateJavaScript("delete globalThis.tokMacDocumentLoaded", in: nil, in: .defaultClient) { [weak self] result in
@@ -368,6 +398,14 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
         if !feed.processTerminated(reloadIfNeeded: reload) { reload() }
     }
 
+    private func verifyLatePreviousExit() {
+        reportAmbiguousExit()
+        feed.navigationFailed(initialNavigation, error: WKError(.webContentProcessTerminated))
+        webView.evaluateJavaScript("true", in: nil, in: .defaultClient) { [weak self] _ in
+            self?.verify(after: 0)
+        }
+    }
+
     private func checkGatedStream(until deadline: TimeInterval) {
         guard ProcessInfo.processInfo.systemUptime < deadline else {
             fail("Stream did not stall, resume and render (bytes=\(receivedStreamBytes), status=\(String(describing: status)), released=\(releasedMiddleChunk), cleared=\(clearedBetweenRequests))")
@@ -385,7 +423,8 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
                 if !releasedMiddleChunk, receivedStreamBytes >= 65536 {
                     // Wait for the stall after the first chunk, even if the prior request also stalled.
                     if status == nil { sawFirstChunkWhileActive = true }
-                    if sawFirstChunkWhileActive, status == .stalled {
+                    let idleStatus: StartupFeedLoad.Status = scenario == .waitForWorkerStream ? .workerStatusUnknown : .stalled
+                    if sawFirstChunkWhileActive, status == idleStatus {
                         releasedMiddleChunk = true
                         releaseStreamGate(0)
                     }
@@ -397,6 +436,26 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
                 self?.checkGatedStream(until: deadline)
+            }
+        }
+    }
+
+    private func checkParallelWorker(until deadline: TimeInterval) {
+        guard ProcessInfo.processInfo.systemUptime < deadline else {
+            fail("Parallel reads did not finish without a reload")
+        }
+        webView.evaluateJavaScript("Number(document.documentElement.dataset.completedJobs || 0)") { [weak self] result, _ in
+            guard let self else { return }
+            if !releasedParallelStream, result as? Int == 1, status == .workerStatusUnknown {
+                releasedParallelStream = true
+                releaseStreamGate(0)
+                releaseStreamGate(1)
+            } else if releasedParallelStream, result as? Int == 2, status == nil {
+                verify(after: 0)
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                self?.checkParallelWorker(until: deadline)
             }
         }
     }
@@ -463,7 +522,8 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
             guard requests == scenario.expectedRequests, failures == expectedFailures else {
                 fail("Received \(requests) requests and \(failures) terminal errors")
             }
-            if scenario == .followUserNavigation, webView.url?.path != "/following" {
+            if scenario == .followUserNavigation || scenario == .latePreviousExitAfterSwitch,
+               webView.url?.path != "/following" {
                 fail("Startup retry replaced the user's navigation")
             }
             if scenario == .stalledThenResumed, !sawStalled || status != nil {
@@ -472,7 +532,7 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
             if scenario.usesGatedStream, !clearedBetweenRequests {
                 fail("Stall hint survived renewed network progress")
             }
-            if scenario == .recoverVideoAfterFailure, status != nil || feed.isManagingStartup {
+            if scenario.recoversVideoAfterFailure, status != nil || feed.isManagingStartup {
                 fail("Failure hint survived late video recovery")
             }
             if scenario == .recoverAfterProbeErrors, !sawStalled || status != nil || feed.isManagingStartup {

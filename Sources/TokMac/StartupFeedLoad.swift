@@ -8,6 +8,7 @@ final class StartupFeedLoad {
 
     enum Status: Equatable {
         case stalled
+        case workerStatusUnknown
         case failed
     }
 
@@ -24,13 +25,13 @@ final class StartupFeedLoad {
         var documentCommitted = false
         var documentFinished = false
         var waitingForRequests = false
+        var waitingOnlyForWorkers = false
         var didRetryProbe = false
         var interrupted = false
     }
 
     private struct Replacement {
         let previous: WKNavigation
-        let current: WKNavigation
         var previousProcessError = false
         var deferredProcessExit = false
     }
@@ -95,6 +96,7 @@ final class StartupFeedLoad {
 
     private func finish() {
         clearAttempt()
+        replacement = nil
         exhausted = false
         setStatus(nil)
     }
@@ -102,7 +104,7 @@ final class StartupFeedLoad {
     func navigationStarted(_ navigation: WKNavigation?) {
         if let attempt {
             if attempt.navigation !== navigation { cancel() }
-        } else if let navigation, exhausted || (replacement != nil && replacement?.current !== navigation) {
+        } else if navigation != nil {
             cancel()
         }
     }
@@ -124,8 +126,15 @@ final class StartupFeedLoad {
     }
 
     func navigationFailed(_ navigation: WKNavigation?, error: Error) {
-        guard !exhausted, let navigation else { return }
+        guard let navigation else { return }
         let processError = (error as? WKError)?.code == .webContentProcessTerminated
+        if exhausted {
+            if processError && attempt?.navigation === navigation {
+                processCheckID = nil
+                clearAttempt()
+            }
+            return
+        }
         if replacement?.previous === navigation && processError {
             if replacement?.deferredProcessExit == true { replacement?.deferredProcessExit = false }
             else { replacement?.previousProcessError = true }
@@ -154,17 +163,22 @@ final class StartupFeedLoad {
     }
 
     func processTerminated(reloadIfNeeded: @escaping () -> Void = {}) -> Bool {
-        // A late termination must not restart a startup that already used its retry.
+        // Keep watching a live retry even after its automatic retry budget is spent.
         if exhausted {
-            clearAttempt()
+            if attempt != nil { checkDocumentProcess(reloadIfNeeded: reloadIfNeeded) }
             return true
         }
-        if let attempt, attempt.interrupted || replacement == nil {
+        guard let attempt else {
+            // The notification can arrive after the user has switched documents.
+            guard webView.url != nil else { return false }
+            checkDocumentProcess(reloadIfNeeded: reloadIfNeeded)
+            return true
+        }
+        guard !attempt.interrupted, let replacement else {
             fail(attempt.navigation, reason: .webProcessTerminated)
             return true
         }
-        guard let replacement else { return false }
-        if let attempt, !attempt.documentCommitted {
+        if !attempt.documentCommitted {
             if webView.isLoading {
                 self.replacement?.deferredProcessExit = !replacement.previousProcessError
                 self.replacement?.previousProcessError = false
@@ -172,12 +186,12 @@ final class StartupFeedLoad {
                 fail(attempt.navigation, reason: .webProcessTerminated)
             }
         } else {
-            checkReplacementProcess(reloadIfNeeded: reloadIfNeeded)
+            checkDocumentProcess(reloadIfNeeded: reloadIfNeeded)
         }
         return true
     }
 
-    private func checkReplacementProcess(reloadIfNeeded: @escaping () -> Void) {
+    private func checkDocumentProcess(reloadIfNeeded: @escaping () -> Void) {
         let id = UUID()
         processCheckID = id
         // This callback carries no navigation. A live committed document can
@@ -187,7 +201,9 @@ final class StartupFeedLoad {
             processCheckID = nil
             if case .success(let value) = result, value as? Bool == true { return }
             replacement = nil
-            if let navigation = attempt?.navigation {
+            if exhausted {
+                clearAttempt()
+            } else if let navigation = attempt?.navigation {
                 fail(navigation, reason: .webProcessTerminated)
             } else {
                 reloadIfNeeded()
@@ -210,7 +226,7 @@ final class StartupFeedLoad {
             return
         }
         attempt = Attempt(navigation: navigation, isRetry: isRetry)
-        replacement = replacedNavigation.map { Replacement(previous: $0, current: navigation) }
+        replacement = replacedNavigation.map { Replacement(previous: $0) }
         recordProgress()
     }
 
@@ -226,9 +242,9 @@ final class StartupFeedLoad {
         setStatus(nil)
         idleCheck?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, attempt?.navigation === navigation else { return }
-            setStatus(.stalled)
-            if attempt?.documentFinished == false, contentCheck == nil {
+            guard let self, let attempt, attempt.navigation === navigation else { return }
+            setStatus(attempt.waitingOnlyForWorkers ? .workerStatusUnknown : .stalled)
+            if !attempt.documentFinished, contentCheck == nil {
                 scheduleProbe(for: navigation, after: 0)
             }
         }
@@ -272,6 +288,8 @@ final class StartupFeedLoad {
             let activity = page["activity"] as? Int ?? 0
             let activityChanged = activity != self.attempt?.requestActivity
             self.attempt?.requestActivity = activity
+            let waitingOnlyForWorkers = page["waitingOnlyForWorkers"] as? Bool == true
+            self.attempt?.waitingOnlyForWorkers = waitingOnlyForWorkers
             if let progress = page["progress"] as? Int, progress > (self.attempt?.requestProgress ?? 0) {
                 self.attempt?.requestProgress = progress
                 recordProgress()
@@ -287,6 +305,9 @@ final class StartupFeedLoad {
                 finish()
             case "waiting":
                 self.attempt?.waitingForRequests = true
+                if status == .stalled || status == .workerStatusUnknown {
+                    setStatus(waitingOnlyForWorkers ? .workerStatusUnknown : .stalled)
+                }
                 scheduleProbe(for: navigation, after: probeInterval)
             case "blank" where self.attempt?.documentFinished == true && !webView.isLoading:
                 if activityChanged || self.attempt?.waitingForRequests == true {
@@ -361,12 +382,14 @@ final class StartupFeedLoad {
         (() => {
             if (!/^\/foryou\/?$/.test(location.pathname)) return;
             let pending = 0;
+            let pendingWorkers = 0;
             let activity = 0;
             let progress = 0;
             let tracking = true;
             const restorations = [];
             const publish = () => {
-                document.documentElement?.setAttribute('data-tokmac-startup-requests', `${pending}:${activity}:${progress}`);
+                document.documentElement?.setAttribute('data-tokmac-startup-requests',
+                    `${pending}:${activity}:${progress}:${pendingWorkers}`);
             };
             const change = (delta, advanced = false) => {
                 if (!tracking) return;
@@ -404,25 +427,29 @@ final class StartupFeedLoad {
                 const workers = new WeakMap();
                 const listeners = new AbortController();
                 restorations.push(() => listeners.abort());
-                const setPending = (worker, pending, advanced = false) => {
-                    if (!tracking || !workers.has(worker)) return;
-                    const wasPending = workers.get(worker);
-                    if (pending === wasPending && !advanced) return;
-                    workers.set(worker, pending);
-                    change(Number(pending) - Number(wasPending), advanced);
+                const setPending = (state, pending, advanced = false) => {
+                    if (!tracking || (pending === state.pending && !advanced)) return;
+                    const delta = Number(pending) - Number(state.pending);
+                    state.pending = pending;
+                    pendingWorkers += delta;
+                    change(delta, advanced);
                 };
                 installProxy(window, 'Worker', {
                     construct(target, args, newTarget) {
                         const worker = Reflect.construct(target, args, newTarget);
                         if (tracking) {
-                            // Worker transfers are opaque until the worker reports data.
-                            workers.set(worker, true);
-                            change(1);
+                            const state = { pending: false, jobs: 0 };
+                            workers.set(worker, state);
+                            setPending(state, true);
                             worker.addEventListener('message', event => {
                                 if (!event.isTrusted) return;
-                                // A completion message can precede a worker closing itself.
-                                // A reused worker becomes pending again on its next job.
-                                setPending(worker, event.data !== 'done', true);
+                                if (event.data === 'done') {
+                                    // A completion can cover one job while another is reading.
+                                    state.jobs = Math.max(0, state.jobs - 1);
+                                    setPending(state, state.jobs > 0, true);
+                                } else {
+                                    setPending(state, true, true);
+                                }
                             }, {signal: listeners.signal});
                         }
                         return worker;
@@ -430,12 +457,17 @@ final class StartupFeedLoad {
                 });
                 wrap(Worker.prototype, 'postMessage', (target, worker, args) => {
                     const result = Reflect.apply(target, worker, args);
-                    setPending(worker, true);
+                    const state = workers.get(worker);
+                    if (tracking && state) {
+                        state.jobs++;
+                        setPending(state, true);
+                    }
                     return result;
                 });
                 wrap(Worker.prototype, 'terminate', (target, worker, args) => {
                     const result = Reflect.apply(target, worker, args);
-                    setPending(worker, false);
+                    const state = workers.get(worker);
+                    if (state) setPending(state, false);
                     workers.delete(worker);
                     return result;
                 });
@@ -582,8 +614,9 @@ final class StartupFeedLoad {
     private static let pageStateScript = #"""
         (() => {
             const tracker = document.documentElement?.getAttribute('data-tokmac-startup-requests');
-            const [pending, activity, progress] = (tracker || '0:0:0').split(':').map(Number);
-            const result = state => ({state, activity, progress});
+            const [pending, activity, progress, workers] = (tracker || '0:0:0:0').split(':').map(Number);
+            const waitingOnlyForWorkers = pending > 0 && pending === workers && document.readyState === 'complete';
+            const result = state => ({state, activity, progress, waitingOnlyForWorkers});
             if (location.href === 'about:blank') return result('blank');
             if (!/^\/foryou\/?$/.test(location.pathname)) return result('ready');
             const visible = element => {
