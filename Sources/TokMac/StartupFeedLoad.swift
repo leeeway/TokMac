@@ -16,10 +16,6 @@ final class StartupFeedLoad {
         case requestRejected, navigationError, serverError, blankPage, webProcessTerminated
     }
 
-    private enum Interruption {
-        case cancelled, processTerminated
-    }
-
     private struct Attempt {
         let navigation: WKNavigation
         let isRetry: Bool
@@ -31,12 +27,7 @@ final class StartupFeedLoad {
         var waitingForRequests = false
         var waitingOnlyForWorkers = false
         var didRetryProbe = false
-        var interruption: Interruption?
-    }
-
-    private struct Replacement {
-        let previous: WKNavigation
-        var previousProcessError = false
+        var navigationCancelled = false
     }
 
     private struct ProcessCheck {
@@ -53,7 +44,6 @@ final class StartupFeedLoad {
     private let updateStatus: (Status?) -> Void
     private let logger = Logger(subsystem: "cn.leeeway.TokMac", category: "startup")
     private var attempt: Attempt?
-    private var replacement: Replacement?
     private var processCheck: ProcessCheck?
     private var deferredProcessExit: (() -> Void)?
     private var exhausted = false
@@ -98,14 +88,12 @@ final class StartupFeedLoad {
     }
 
     func cancel() {
-        replacement = nil
         processCheck = nil
         finish()
     }
 
     private func finish() {
         clearAttempt()
-        replacement = nil
         exhausted = false
         setStatus(nil)
     }
@@ -122,7 +110,7 @@ final class StartupFeedLoad {
         guard let navigation, attempt?.navigation === navigation else { return }
         navigationCommitted(navigation)
         attempt?.documentFinished = true
-        attempt?.interruption = nil
+        attempt?.navigationCancelled = false
         recordProgress()
         scheduleProbe(for: navigation, after: contentGracePeriod)
     }
@@ -134,34 +122,33 @@ final class StartupFeedLoad {
         deferredProcessExit = nil
     }
 
-    func navigationFailed(_ navigation: WKNavigation?, error: Error) {
-        guard let navigation else { return }
+    func navigationFailed(_ navigation: WKNavigation?, error: Error, onConfirmedExit: () -> Void = {}) {
+        guard let navigation, let attempt, attempt.navigation === navigation else { return }
         let processError = (error as? WKError)?.code == .webContentProcessTerminated
-        if exhausted {
-            if processError && attempt?.navigation === navigation {
-                if let confirm = processCheck?.confirm { confirm() }
-                else { clearAttempt() }
+        if processError {
+            if attempt.documentCommitted {
+                if let confirm = processCheck?.confirm ?? deferredProcessExit {
+                    confirm()
+                    return
+                }
+                onConfirmedExit()
             }
-            return
+            if exhausted {
+                clearAttempt()
+            } else {
+                // The error identifies this navigation. A provisional failure alone
+                // does not prove the document behind it or its downloads are gone.
+                fail(navigation, reason: .webProcessTerminated)
+            }
+        } else if !exhausted {
+            if (error as? URLError)?.code == .cancelled {
+                self.attempt?.navigationCancelled = true
+                cancelChecks()
+                resolveDeferredProcessExit()
+            } else {
+                fail(navigation, reason: .navigationError)
+            }
         }
-        if replacement?.previous === navigation && processError {
-            if deferredProcessExit != nil { deferredProcessExit = nil }
-            else { replacement?.previousProcessError = true }
-            return
-        }
-        guard attempt?.navigation === navigation else { return }
-        if processError || (error as? URLError)?.code == .cancelled {
-            // A replacement navigation or an explicit user action can still cancel startup.
-            // Keep the budget until then so the process delegate can finish this attempt.
-            attempt?.interruption = processError ? .processTerminated : .cancelled
-            probeID = nil
-            contentCheck?.cancel()
-            contentCheck = nil
-            if let confirm = deferredProcessExit { confirm() }
-            else if processError { processCheck?.confirm() }
-            return
-        }
-        fail(navigation, reason: .navigationError)
     }
 
     func receivedServerError() -> Bool {
@@ -176,19 +163,13 @@ final class StartupFeedLoad {
         }
         if exhausted {
             // Keep watching a live retry even after its automatic retry budget is spent.
-            if attempt != nil { checkDocumentProcess(confirm: confirm) }
+            if attempt != nil || webView.url != nil { checkDocumentProcess(confirm: confirm) }
             return true
         }
         if let attempt {
-            if attempt.interruption == .processTerminated || (!attempt.documentCommitted && attempt.interruption == .cancelled) {
-                confirm()
-            } else if !attempt.documentCommitted && webView.isLoading {
+            if !attempt.documentCommitted && webView.isLoading {
                 // A provisional load can still replace the document that produced this notification.
-                if replacement?.previousProcessError == true {
-                    replacement?.previousProcessError = false
-                } else {
-                    deferredProcessExit = confirm
-                }
+                deferredProcessExit = confirm
             } else {
                 checkDocumentProcess(confirm: confirm)
             }
@@ -207,15 +188,19 @@ final class StartupFeedLoad {
         webView.evaluateJavaScript("globalThis.tokMacDocumentLoaded === true", in: nil, in: .defaultClient) { [weak self] result in
             guard let self, processCheck?.id == check.id else { return }
             processCheck = nil
-            if case .success(let value) = result, value as? Bool == true { return }
-            check.confirm()
+            if case .success(let value) = result, value as? Bool == true {
+                if let attempt, attempt.navigationCancelled || (!attempt.documentCommitted && !webView.isLoading) {
+                    finish()
+                }
+            } else {
+                check.confirm()
+            }
         }
     }
 
     private func confirmDocumentExit(onConfirmedExit: () -> Void, reloadIfNeeded: () -> Void) {
         processCheck = nil
         deferredProcessExit = nil
-        replacement = nil
         onConfirmedExit()
         if exhausted {
             clearAttempt()
@@ -227,10 +212,16 @@ final class StartupFeedLoad {
     }
 
     private func resolveDeferredProcessExit() {
-        if !webView.isLoading { deferredProcessExit?() }
+        if !webView.isLoading { checkDeferredProcessExit() }
     }
 
-    private func load(isRetry: Bool, replacedNavigation: WKNavigation? = nil) {
+    private func checkDeferredProcessExit() {
+        guard let confirm = deferredProcessExit else { return }
+        deferredProcessExit = nil
+        checkDocumentProcess(confirm: confirm)
+    }
+
+    private func load(isRetry: Bool) {
         let request = URLRequest(url: feedURL,
                                  cachePolicy: isRetry ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy,
                                  timeoutInterval: Self.requestTimeout)
@@ -239,7 +230,6 @@ final class StartupFeedLoad {
             return
         }
         attempt = Attempt(navigation: navigation, isRetry: isRetry)
-        replacement = replacedNavigation.map { Replacement(previous: $0) }
         recordProgress()
     }
 
@@ -277,7 +267,7 @@ final class StartupFeedLoad {
     }
 
     private func checkPage(for navigation: WKNavigation) {
-        guard let attempt, attempt.navigation === navigation, attempt.interruption == nil else { return }
+        guard let attempt, attempt.navigation === navigation, !attempt.navigationCancelled else { return }
         guard attempt.documentCommitted || attempt.documentFinished else {
             scheduleProbe(for: navigation, after: probeInterval)
             return
@@ -374,12 +364,11 @@ final class StartupFeedLoad {
         } else {
             clearAttempt()
         }
-        recover(isRetry: attempt.isRetry, reason: reason, navigation: navigation)
+        recover(isRetry: attempt.isRetry, reason: reason)
     }
 
-    private func recover(isRetry: Bool, reason: Failure, navigation: WKNavigation? = nil) {
+    private func recover(isRetry: Bool, reason: Failure) {
         if isRetry {
-            replacement = nil
             exhausted = true
             logger.notice("Startup feed failed after retry: \(reason.rawValue, privacy: .public)")
             setStatus(.failed)
@@ -388,7 +377,7 @@ final class StartupFeedLoad {
             }
         } else {
             logger.notice("Retrying startup feed: \(reason.rawValue, privacy: .public)")
-            load(isRetry: true, replacedNavigation: navigation)
+            load(isRetry: true)
         }
     }
 
@@ -449,26 +438,51 @@ final class StartupFeedLoad {
                     pendingWorkers += delta;
                     change(delta, advanced);
                 };
+                const jobID = data => {
+                    const id = data?.jobId ?? data?.job;
+                    return (typeof id === 'string' && id.length > 0) || Number.isSafeInteger(id) ? id : undefined;
+                };
+                const reportWorkerMessage = (state, data) => {
+                    const id = jobID(data);
+                    const previous = id === undefined ? state.anonymousLoaded : state.jobs.get(id);
+                    if (previous === null) return; // The identified job already completed.
+                    if (data === 'done' || data?.type === 'done') {
+                        if (id === undefined) {
+                            // A bare completion can describe either job or repeat a previous one.
+                            if (state.receivedPageMessages || state.jobs.size || state.unidentifiedJobs !== 1) return;
+                            state.anonymousLoaded = 0;
+                        } else {
+                            state.jobs.set(id, null);
+                            if (previous === undefined && state.unidentifiedJobs === 0) return;
+                        }
+                        if ((id === undefined || previous === undefined) && state.unidentifiedJobs > 0) {
+                            state.unidentifiedJobs--;
+                        }
+                        setPending(state, state.unidentifiedJobs > 0 || [...state.jobs.values()].some(bytes => bytes !== null), true);
+                    } else if (data?.type === 'progress' && Number.isFinite(data.loaded) && data.loaded > (previous ?? 0)) {
+                        if (id === undefined) {
+                            state.anonymousLoaded = data.loaded;
+                            if (!state.pending) state.unidentifiedJobs = 1;
+                        } else {
+                            if (previous === undefined && state.unidentifiedJobs > 0) state.unidentifiedJobs--;
+                            state.jobs.set(id, data.loaded);
+                        }
+                        setPending(state, true, true);
+                    }
+                };
                 installProxy(window, 'Worker', {
                     construct(target, args, newTarget) {
                         const worker = Reflect.construct(target, args, newTarget);
                         if (tracking) {
                             // A worker can start reading before the page sends its first job.
-                            const state = { pending: false, jobs: 1, loaded: 0 };
+                            const state = {
+                                pending: false, unidentifiedJobs: 1, receivedPageMessages: false,
+                                anonymousLoaded: 0, jobs: new Map()
+                            };
                             workers.set(worker, state);
                             setPending(state, true);
                             worker.addEventListener('message', ({isTrusted, data}) => {
-                                if (!tracking || !isTrusted) return;
-                                if (data === 'done' && state.jobs > 0) {
-                                    state.jobs--;
-                                    if (state.jobs === 0) state.loaded = 0;
-                                    setPending(state, state.jobs > 0, true);
-                                } else if (data?.type === 'progress' && Number.isFinite(data.loaded) && data.loaded > state.loaded) {
-                                    // Heartbeats and repeated reports do not advance the stream.
-                                    state.loaded = data.loaded;
-                                    if (state.jobs === 0) state.jobs = 1;
-                                    setPending(state, true, true);
-                                }
+                                if (tracking && isTrusted) reportWorkerMessage(state, data);
                             }, {signal: listeners.signal});
                         }
                         return worker;
@@ -478,7 +492,8 @@ final class StartupFeedLoad {
                     const result = Reflect.apply(target, worker, args);
                     const state = workers.get(worker);
                     if (tracking && state) {
-                        state.jobs++;
+                        state.receivedPageMessages = true;
+                        state.unidentifiedJobs++;
                         setPending(state, true);
                     }
                     return result;

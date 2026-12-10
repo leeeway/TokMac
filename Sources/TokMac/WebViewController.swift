@@ -516,9 +516,16 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
     // MARK: - WKNavigationDelegate (Downloads & Navigation)
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         guard webView === self.webView else { return }
+        let confirmExit = processExitCleanup()
+        if startupFeed.processTerminated(onConfirmedExit: confirmExit, reloadIfNeeded: { [weak self] in self?.recoverWebPage() }) { return }
+        confirmExit()
+        recoverWebPage()
+    }
+
+    private func processExitCleanup() -> () -> Void {
         let affectedDownload = downloadID
         let affectedDetails = pendingWatchLaterDetails?.0
-        let confirmExit = { [weak self] in
+        return { [weak self] in
             guard let self else { return }
             if let affectedDetails, pendingWatchLaterDetails?.0 === affectedDetails {
                 pendingWatchLaterDetails = nil
@@ -528,9 +535,6 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
                 showDownloadHUD().showError(message: "网页进程已退出，视频下载已取消")
             }
         }
-        if startupFeed.processTerminated(onConfirmedExit: confirmExit, reloadIfNeeded: { [weak self] in self?.recoverWebPage() }) { return }
-        confirmExit()
-        recoverWebPage()
     }
 
     private func recoverWebPage() {
@@ -575,7 +579,7 @@ final class WebViewController: NSViewController, WKNavigationDelegate, WKUIDeleg
 
     private func handleNavigationFailure(_ navigation: WKNavigation?, error: Error) {
         if pendingWatchLaterDetails?.0 === navigation { pendingWatchLaterDetails = nil }
-        startupFeed.navigationFailed(navigation, error: error)
+        startupFeed.navigationFailed(navigation, error: error, onConfirmedExit: processExitCleanup())
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, preferences: WKWebpagePreferences, decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void) {

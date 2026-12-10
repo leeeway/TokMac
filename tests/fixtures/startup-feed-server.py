@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 stream_gates = {
     scenario: (Event(), Event())
     for scenario in ("resumedBetweenRequests", "resumePipe", "waitForWorkerStream", "parallelWorkerReads",
-                     "workerStartsOwnRead")
+                     "workerStartsOwnRead", "workerDuplicateCompletion", "workerProgressByJob")
 }
 worker_retry_loads = {
     scenario: count() for scenario in ("retryAfterWorkerCloses", "silentWorkerExit", "workerHeartbeatAfterClose")
@@ -57,23 +57,26 @@ class Handler(BaseHTTPRequestHandler):
                 const readInWorker = (test, onDone) => {
                     const worker = new Worker('/stream-worker.js?test=' + test);
                     worker.onmessage = event => {
-                        if (event.data === 'done') {
+                        if (test === 'workerProgressByJob' && event.data?.job !== 'slow') return;
+                        if (event.data === 'done' || event.data?.type === 'done') {
                             if (test === 'stopAfterWorkerEnds') worker.terminate();
                             onDone();
                         } else if (event.data?.type === 'progress') {
                             document.documentElement.dataset.receivedBytes = event.data.loaded;
                         }
                     };
+                    if (test === 'workerProgressByJob') worker.postMessage('slow');
                 };
             """
             parallel_worker = """
                 const readTogether = test => {
                     const worker = new Worker('/stream-worker.js?test=' + test);
-                    let completedJobs = 0;
+                    const completedJobs = new Set();
                     worker.onmessage = ({data}) => {
-                        if (data !== 'done') return;
-                        document.documentElement.dataset.completedJobs = ++completedJobs;
-                        if (completedJobs === 2) render();
+                        if (data?.type !== 'done') return;
+                        completedJobs.add(data.job);
+                        document.documentElement.dataset.completedJobs = completedJobs.size;
+                        if (completedJobs.size === 2) render();
                     };
                     if (test === 'parallelWorkerReads') worker.postMessage('/gated-stream?test=' + test);
                     worker.postMessage('/fast-worker-response');
@@ -133,11 +136,13 @@ class Handler(BaseHTTPRequestHandler):
                     })();
                 """,
                 "waitForWorkerStream": worker + "readInWorker('waitForWorkerStream', render);",
+                "workerProgressByJob": worker + "readInWorker('workerProgressByJob', render);",
                 "stopAfterWorkerEnds": worker + "readInWorker('stopAfterWorkerEnds', () => {});",
                 "retryAfterWorkerCloses": worker + "readInWorker('retryAfterWorkerCloses', () => {});",
                 "silentWorkerExit": "new Worker('/stream-worker.js?test=silentWorkerExit');",
                 "parallelWorkerReads": parallel_worker + "readTogether('parallelWorkerReads');",
                 "workerStartsOwnRead": parallel_worker + "readTogether('workerStartsOwnRead');",
+                "workerDuplicateCompletion": parallel_worker + "readTogether('workerDuplicateCompletion');",
                 "workerHeartbeatAfterClose": """
                     new Worker('/stream-worker.js?test=silentWorkerExit');
                     const worker = new Worker('/stream-worker.js?test=heartbeat');
@@ -195,16 +200,44 @@ class Handler(BaseHTTPRequestHandler):
                     }, 170);
                     """, "text/javascript")
                 return
-            if test in ("parallelWorkerReads", "workerStartsOwnRead"):
+            if test in ("parallelWorkerReads", "workerStartsOwnRead", "workerDuplicateCompletion"):
                 self.respond(b"""
+                    const test = new URLSearchParams(location.search).get('test');
                     const read = async endpoint => {
                         const response = await fetch(endpoint);
                         await response.arrayBuffer();
-                        postMessage('done');
+                        const job = endpoint === '/fast-worker-response' ? 'fast' : 'slow';
+                        const done = {type: 'done', job};
+                        postMessage(done);
+                        if (test === 'workerDuplicateCompletion' && job === 'fast') {
+                            postMessage(done);
+                            postMessage('done');
+                            postMessage('done');
+                        }
                     };
-                    const test = new URLSearchParams(location.search).get('test');
-                    if (test === 'workerStartsOwnRead') read('/gated-stream?test=' + test);
+                    if (test !== 'parallelWorkerReads') read('/gated-stream?test=' + test);
                     addEventListener('message', ({data}) => read(data));
+                    """, "text/javascript")
+                return
+            if test == "workerProgressByJob":
+                self.respond(b"""
+                    const fast = (async () => {
+                        const response = await fetch('/large-worker-response');
+                        const data = await response.arrayBuffer();
+                        postMessage({type: 'progress', job: 'fast', loaded: data.byteLength});
+                        postMessage({type: 'done', job: 'fast'});
+                    })();
+                    addEventListener('message', async () => {
+                        await fast;
+                        const response = await fetch('/gated-stream?test=workerProgressByJob');
+                        const reader = response.body.getReader();
+                        let loaded = 0;
+                        for (let chunk; !(chunk = await reader.read()).done;) {
+                            loaded += chunk.value.byteLength;
+                            postMessage({type: 'progress', job: 'slow', loaded});
+                        }
+                        postMessage({type: 'done', job: 'slow'});
+                    });
                     """, "text/javascript")
                 return
             self.respond(b"""
@@ -224,6 +257,8 @@ class Handler(BaseHTTPRequestHandler):
                 """, "text/javascript")
         elif url.path == "/fast-worker-response":
             self.respond(b"Complete", "text/plain")
+        elif url.path == "/large-worker-response":
+            self.respond(b"x" * 262144, "application/octet-stream")
         elif url.path == "/chunks":
             chunk = b"x" * 1024
             self.send_response(200)
