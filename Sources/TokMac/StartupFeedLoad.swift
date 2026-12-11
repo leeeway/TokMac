@@ -186,19 +186,27 @@ final class StartupFeedLoad {
         return true
     }
 
-    private func checkDocumentProcess(confirm: @escaping () -> Void) {
+    private func checkDocumentProcess(confirm: @escaping () -> Void, retryOnError: Bool = true) {
         let check = ProcessCheck(confirm: confirm)
         processCheck = check
         // A live document can answer from its isolated world even after startup reports ready.
         webView.evaluateJavaScript("globalThis.tokMacDocumentLoaded === true", in: nil, in: .defaultClient) { [weak self] result in
             guard let self, processCheck?.id == check.id else { return }
             processCheck = nil
-            if case .success(let value) = result, value as? Bool == true {
+            switch result {
+            case .success(let value):
+                guard value as? Bool == true else {
+                    check.confirm()
+                    return
+                }
                 if let attempt, attempt.navigationCancelled || (!attempt.documentCommitted && !webView.isLoading) {
                     finish()
                 }
-            } else {
+            case .failure(let error) where (error as? WKError)?.code == .webContentProcessTerminated:
                 check.confirm()
+            case .failure:
+                // A transient evaluation error does not establish that the document has exited.
+                if retryOnError { checkDocumentProcess(confirm: confirm, retryOnError: false) }
             }
         }
     }
@@ -433,11 +441,13 @@ final class StartupFeedLoad {
             const wrap = (object, name, apply = trackPromise) => installProxy(object, name, { apply });
             wrap(window, 'fetch');
             if (window.Worker) {
-                const workers = new WeakSet();
+                const workers = new WeakMap();
                 const listeners = new AbortController();
                 restorations.push(() => listeners.abort());
                 const jobID = data => {
-                    const id = data?.jobId ?? data?.job;
+                    if (!data || typeof data !== 'object') return undefined;
+                    const id = Object.getOwnPropertyDescriptor(data, 'jobId')?.value ??
+                        Object.getOwnPropertyDescriptor(data, 'job')?.value;
                     return (typeof id === 'string' && id.length > 0) || Number.isSafeInteger(id) ? id : undefined;
                 };
                 const reportWorkerMessage = (jobs, data) => {
@@ -459,7 +469,7 @@ final class StartupFeedLoad {
                         if (tracking) {
                             // A job completion does not identify the worker's lifetime or its other reads.
                             const jobs = new Map();
-                            workers.add(worker);
+                            workers.set(worker, jobs);
                             pendingWorkers++;
                             change(1);
                             worker.addEventListener('message', ({isTrusted, data}) => {
@@ -468,6 +478,14 @@ final class StartupFeedLoad {
                         }
                         return worker;
                     }
+                });
+                wrap(Worker.prototype, 'postMessage', (target, worker, args) => {
+                    const result = Reflect.apply(target, worker, args);
+                    const jobs = workers.get(worker);
+                    const id = jobID(args[0]);
+                    // An explicit dispatch can start a new read at the same byte count.
+                    if (tracking && id !== undefined && jobs?.get(id)?.finished) jobs.delete(id);
+                    return result;
                 });
                 wrap(Worker.prototype, 'terminate', (target, worker, args) => {
                     const result = Reflect.apply(target, worker, args);

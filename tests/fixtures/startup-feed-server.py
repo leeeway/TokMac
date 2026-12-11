@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 
 parallel_worker_tests = ("parallelWorkerReads", "workerStartsOwnRead", "workerDuplicateCompletion",
                          "autonomousWorkerDuplicateDone")
-worker_progress_tests = ("workerProgressByJob", "workerReusesJobId")
+worker_progress_tests = ("workerProgressByJob", "workerReusesJobId", "workerReusesSameByteCount")
 stream_gates = {scenario: (Event(), Event())
                 for scenario in ("resumedBetweenRequests", "resumePipe", "waitForWorkerStream",
                                  *parallel_worker_tests, *worker_progress_tests)}
@@ -61,7 +61,12 @@ class Handler(BaseHTTPRequestHandler):
                 const readInWorker = (test, onDone) => {
                     const worker = new Worker('/stream-worker.js?test=' + test);
                     worker.onmessage = event => {
-                        if ((test === 'workerProgressByJob' || test === 'workerReusesJobId') && event.data?.phase !== 'slow') return;
+                        if (test === 'workerReusesSameByteCount' && event.data?.phase === 'fast' && event.data.type === 'done') {
+                            document.documentElement.dataset.firstJobFinished = 'true';
+                            worker.postMessage({job: 'fast'});
+                            return;
+                        }
+                        if (event.data?.phase === 'fast') return;
                         if (event.data === 'done' || event.data?.type === 'done') {
                             if (test === 'stopAfterWorkerEnds') worker.terminate();
                             document.documentElement.dataset.workerFinished = 'true';
@@ -143,6 +148,7 @@ class Handler(BaseHTTPRequestHandler):
                 "waitForWorkerStream": worker + "readInWorker('waitForWorkerStream', render);",
                 "workerProgressByJob": worker + "readInWorker('workerProgressByJob', render);",
                 "workerReusesJobId": worker + "readInWorker('workerReusesJobId', render);",
+                "workerReusesSameByteCount": worker + "readInWorker('workerReusesSameByteCount', render);",
                 "stopAfterWorkerEnds": worker + "readInWorker('stopAfterWorkerEnds', () => {});",
                 "manualRetryAfterWorkerCloses": worker + "readInWorker('manualRetryAfterWorkerCloses', () => {});",
                 "silentWorkerExit": "new Worker('/stream-worker.js?test=silentWorkerExit');",
@@ -172,17 +178,17 @@ class Handler(BaseHTTPRequestHandler):
         elif url.path == "/videos":
             self.respond(b'{"loaded":true}', "application/json", delay=1.2)
         elif url.path == "/gated-stream":
-            middle, finish = stream_gates[parse_qs(url.query)["test"][0]]
+            scenario = parse_qs(url.query)["test"][0]
+            middle, finish = stream_gates[scenario]
             chunk = b"x" * 65536
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Length", str(3 * len(chunk)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            self.wfile.write(chunk)
-            self.wfile.flush()
-            for gate in (middle, finish):
-                if not gate.wait(timeout=15):
+            gates = (middle, finish, None) if scenario == "workerReusesSameByteCount" else (None, middle, finish)
+            for gate in gates:
+                if gate is not None and not gate.wait(timeout=15):
                     self.close_connection = True
                     return
                 self.wfile.write(chunk)
@@ -236,9 +242,10 @@ class Handler(BaseHTTPRequestHandler):
             if test in worker_progress_tests:
                 self.respond(b"""
                     const test = new URLSearchParams(location.search).get('test');
-                    const slowJob = test === 'workerReusesJobId' ? 'fast' : 'slow';
+                    const sameByteCount = test === 'workerReusesSameByteCount';
+                    const slowJob = test === 'workerProgressByJob' ? 'slow' : 'fast';
                     const fast = (async () => {
-                        const response = await fetch('/large-worker-response');
+                        const response = await fetch(sameByteCount ? '/matching-worker-response' : '/large-worker-response');
                         const data = await response.arrayBuffer();
                         postMessage({type: 'progress', job: 'fast', phase: 'fast', loaded: data.byteLength});
                         postMessage({type: 'done', job: 'fast', phase: 'fast'});
@@ -250,7 +257,9 @@ class Handler(BaseHTTPRequestHandler):
                         let loaded = 0;
                         for (let chunk; !(chunk = await reader.read()).done;) {
                             loaded += chunk.value.byteLength;
-                            postMessage({type: 'progress', job: slowJob, phase: 'slow', loaded});
+                            if (!sameByteCount || loaded >= 65536) {
+                                postMessage({type: 'progress', job: slowJob, phase: 'slow', loaded});
+                            }
                         }
                         postMessage({type: 'done', job: slowJob, phase: 'slow'});
                     });
@@ -275,6 +284,8 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(b"Complete", "text/plain")
         elif url.path == "/large-worker-response":
             self.respond(b"x" * 262144, "application/octet-stream")
+        elif url.path == "/matching-worker-response":
+            self.respond(b"x" * 65536, "application/octet-stream")
         elif url.path == "/chunks":
             chunk = b"x" * 1024
             self.send_response(200)
