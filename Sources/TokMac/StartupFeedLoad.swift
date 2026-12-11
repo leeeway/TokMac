@@ -152,8 +152,13 @@ final class StartupFeedLoad {
     }
 
     func receivedServerError() -> Bool {
-        guard !exhausted, let navigation = attempt?.navigation else { return false }
-        DispatchQueue.main.async { [weak self] in self?.fail(navigation, reason: .serverError) }
+        guard !exhausted, let attempt, !attempt.navigationCancelled else { return false }
+        let navigation = attempt.navigation
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !exhausted, let currentAttempt = self.attempt,
+                  currentAttempt.navigation === navigation, !currentAttempt.navigationCancelled else { return }
+            fail(navigation, reason: .serverError)
+        }
         return true
     }
 
@@ -428,81 +433,48 @@ final class StartupFeedLoad {
             const wrap = (object, name, apply = trackPromise) => installProxy(object, name, { apply });
             wrap(window, 'fetch');
             if (window.Worker) {
-                const workers = new WeakMap();
+                const workers = new WeakSet();
                 const listeners = new AbortController();
                 restorations.push(() => listeners.abort());
-                const setPending = (state, pending, advanced = false) => {
-                    if (!tracking || (pending === state.pending && !advanced)) return;
-                    const delta = Number(pending) - Number(state.pending);
-                    state.pending = pending;
-                    pendingWorkers += delta;
-                    change(delta, advanced);
-                };
                 const jobID = data => {
                     const id = data?.jobId ?? data?.job;
                     return (typeof id === 'string' && id.length > 0) || Number.isSafeInteger(id) ? id : undefined;
                 };
-                const reportWorkerMessage = (state, data) => {
+                const reportWorkerMessage = (jobs, data) => {
                     const id = jobID(data);
-                    const previous = id === undefined ? state.anonymousLoaded : state.jobs.get(id);
-                    if (previous === null) return; // The identified job already completed.
-                    if (data === 'done' || data?.type === 'done') {
-                        if (id === undefined) {
-                            // A bare completion can describe either job or repeat a previous one.
-                            if (state.receivedPageMessages || state.jobs.size || state.unidentifiedJobs !== 1) return;
-                            state.anonymousLoaded = 0;
-                        } else {
-                            state.jobs.set(id, null);
-                            if (previous === undefined && state.unidentifiedJobs === 0) return;
-                        }
-                        if ((id === undefined || previous === undefined) && state.unidentifiedJobs > 0) {
-                            state.unidentifiedJobs--;
-                        }
-                        setPending(state, state.unidentifiedJobs > 0 || [...state.jobs.values()].some(bytes => bytes !== null), true);
-                    } else if (data?.type === 'progress' && Number.isFinite(data.loaded) && data.loaded > (previous ?? 0)) {
-                        if (id === undefined) {
-                            state.anonymousLoaded = data.loaded;
-                            if (!state.pending) state.unidentifiedJobs = 1;
-                        } else {
-                            if (previous === undefined && state.unidentifiedJobs > 0) state.unidentifiedJobs--;
-                            state.jobs.set(id, data.loaded);
-                        }
-                        setPending(state, true, true);
+                    const previous = jobs.get(id);
+                    if (data?.type === 'done' && id !== undefined) {
+                        if (previous) previous.finished = true;
+                        return;
                     }
+                    if (data?.type !== 'progress' || !Number.isFinite(data.loaded) || data.loaded <= 0) return;
+                    // Reused identifiers can restart their byte count after completion.
+                    if (previous && (data.loaded === previous.loaded || (!previous.finished && data.loaded < previous.loaded))) return;
+                    jobs.set(id, {loaded: data.loaded, finished: false});
+                    change(0, true);
                 };
                 installProxy(window, 'Worker', {
                     construct(target, args, newTarget) {
                         const worker = Reflect.construct(target, args, newTarget);
                         if (tracking) {
-                            // A worker can start reading before the page sends its first job.
-                            const state = {
-                                pending: false, unidentifiedJobs: 1, receivedPageMessages: false,
-                                anonymousLoaded: 0, jobs: new Map()
-                            };
-                            workers.set(worker, state);
-                            setPending(state, true);
+                            // A job completion does not identify the worker's lifetime or its other reads.
+                            const jobs = new Map();
+                            workers.add(worker);
+                            pendingWorkers++;
+                            change(1);
                             worker.addEventListener('message', ({isTrusted, data}) => {
-                                if (tracking && isTrusted) reportWorkerMessage(state, data);
+                                if (tracking && isTrusted && workers.has(worker)) reportWorkerMessage(jobs, data);
                             }, {signal: listeners.signal});
                         }
                         return worker;
                     }
                 });
-                wrap(Worker.prototype, 'postMessage', (target, worker, args) => {
-                    const result = Reflect.apply(target, worker, args);
-                    const state = workers.get(worker);
-                    if (tracking && state) {
-                        state.receivedPageMessages = true;
-                        state.unidentifiedJobs++;
-                        setPending(state, true);
-                    }
-                    return result;
-                });
                 wrap(Worker.prototype, 'terminate', (target, worker, args) => {
                     const result = Reflect.apply(target, worker, args);
-                    const state = workers.get(worker);
-                    if (state) setPending(state, false);
-                    workers.delete(worker);
+                    if (tracking && workers.delete(worker)) {
+                        pendingWorkers--;
+                        change(-1);
+                    }
                     return result;
                 });
             }

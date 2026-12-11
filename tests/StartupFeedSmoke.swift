@@ -10,23 +10,24 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
         case stalledThenResumed, waitForFetchBody, waitForXHR, retryAfterSlowBlankProbe, stopAfterWebProcessExit
         case resumedBetweenRequests, waitForStream, waitForStreamIterator, recoverVideoAfterFailure
         case exitAfterBlankRecheck, exitDuringBlankRecheck
-        case resumePipe, recoverAfterProbeErrors, waitForWorkerStream, stopAfterWorkerEnds, retryAfterWorkerCloses
+        case resumePipe, recoverAfterProbeErrors, waitForWorkerStream, stopAfterWorkerEnds, manualRetryAfterWorkerCloses
         case latePreviousExit, latePreviousExitAfterCommit, exitBeforeOldNavigationError, latePreviousExitAfterReady
         case cancelBeforeProcessExit, exitFromRecoveredPage
         case silentWorkerExit, parallelWorkerReads, latePreviousExitAfterFailure, latePreviousExitAfterSwitch
         case workerHeartbeatAfterClose, workerStartsOwnRead, latePreviousExitAfterRestart
         case workerProgressByJob, workerDuplicateCompletion, lateExitDuringRestartCancellation, currentRetryExitAfterOldError
+        case workerReusesJobId, autonomousWorkerDuplicateDone, cancelAfterQueuedServerError, retryServerError
 
         var expectedRequests: Int {
             switch self {
-            case .latePreviousExitAfterRestart, .lateExitDuringRestartCancellation: return 3
+            case .latePreviousExitAfterRestart, .lateExitDuringRestartCancellation, .cancelAfterQueuedServerError: return 3
             case .retryNetworkError, .retryEmptyPage, .stopAfterRetry, .stopAfterTwoBlankPages,
                  .retryAfterSlowBlankProbe, .stopAfterWebProcessExit, .recoverVideoAfterFailure,
                  .exitAfterBlankRecheck, .exitDuringBlankRecheck, .latePreviousExit, .latePreviousExitAfterCommit,
                  .exitBeforeOldNavigationError, .latePreviousExitAfterReady, .cancelBeforeProcessExit, .exitFromRecoveredPage,
-                 .stopAfterWorkerEnds, .retryAfterWorkerCloses, .silentWorkerExit,
+                 .stopAfterWorkerEnds, .manualRetryAfterWorkerCloses, .silentWorkerExit,
                  .latePreviousExitAfterFailure, .latePreviousExitAfterSwitch, .workerHeartbeatAfterClose,
-                 .currentRetryExitAfterOldError:
+                 .currentRetryExitAfterOldError, .retryServerError:
                 return 2
             default:
                 return 1
@@ -36,9 +37,10 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
         var usesHTTP: Bool {
             switch self {
             case .waitForFetchBody, .waitForXHR, .resumedBetweenRequests, .waitForStream, .waitForStreamIterator,
-                 .resumePipe, .waitForWorkerStream, .stopAfterWorkerEnds, .retryAfterWorkerCloses,
+                 .resumePipe, .waitForWorkerStream, .stopAfterWorkerEnds, .manualRetryAfterWorkerCloses,
                  .silentWorkerExit, .parallelWorkerReads, .workerHeartbeatAfterClose, .workerStartsOwnRead,
-                 .workerProgressByJob, .workerDuplicateCompletion: return true
+                 .workerProgressByJob, .workerDuplicateCompletion, .workerReusesJobId,
+                 .autonomousWorkerDuplicateDone: return true
             default: return false
             }
         }
@@ -58,7 +60,7 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
                  .latePreviousExit, .latePreviousExitAfterCommit, .exitBeforeOldNavigationError,
                  .latePreviousExitAfterReady, .cancelBeforeProcessExit, .exitFromRecoveredPage,
                  .latePreviousExitAfterSwitch, .latePreviousExitAfterRestart, .lateExitDuringRestartCancellation,
-                 .currentRetryExitAfterOldError: return true
+                 .currentRetryExitAfterOldError, .cancelAfterQueuedServerError: return true
             default: return false
             }
         }
@@ -73,20 +75,24 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
             self == .resumedBetweenRequests || self == .resumePipe || usesGatedWorkerStream
         }
 
-        var usesGatedWorkerStream: Bool { self == .waitForWorkerStream || self == .workerProgressByJob }
+        var usesGatedWorkerStream: Bool { self == .waitForWorkerStream || self == .workerProgressByJob || self == .workerReusesJobId }
         var recoversVideoAfterFailure: Bool { self == .recoverVideoAfterFailure || self == .latePreviousExitAfterFailure }
-        var usesManualWorkerReload: Bool { self == .silentWorkerExit || self == .workerHeartbeatAfterClose }
-        var checksParallelWorkers: Bool {
-            self == .parallelWorkerReads || self == .workerStartsOwnRead || self == .workerDuplicateCompletion
+        var usesManualWorkerReload: Bool {
+            self == .silentWorkerExit || self == .workerHeartbeatAfterClose || self == .manualRetryAfterWorkerCloses
         }
-        var restartsAfterRecovery: Bool { self == .latePreviousExitAfterRestart || self == .lateExitDuringRestartCancellation }
+        var checksParallelWorkers: Bool {
+            self == .parallelWorkerReads || self == .workerStartsOwnRead || self == .workerDuplicateCompletion ||
+                self == .autonomousWorkerDuplicateDone
+        }
+        var cancelsRestart: Bool { self == .lateExitDuringRestartCancellation || self == .cancelAfterQueuedServerError }
+        var restartsAfterRecovery: Bool { self == .latePreviousExitAfterRestart || cancelsRestart }
 
         var expectsReadyRetry: Bool {
             switch self {
             case .latePreviousExit, .latePreviousExitAfterCommit, .exitBeforeOldNavigationError,
-                 .latePreviousExitAfterReady, .exitFromRecoveredPage, .retryAfterWorkerCloses,
+                 .latePreviousExitAfterReady, .exitFromRecoveredPage, .manualRetryAfterWorkerCloses,
                  .silentWorkerExit, .latePreviousExitAfterSwitch, .workerHeartbeatAfterClose,
-                 .latePreviousExitAfterRestart, .lateExitDuringRestartCancellation: return true
+                 .latePreviousExitAfterRestart, .lateExitDuringRestartCancellation, .cancelAfterQueuedServerError: return true
             default: return false
             }
         }
@@ -150,6 +156,12 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
                     webView.evaluateJavaScript("Number(document.documentElement.dataset.heartbeats || 0)") { [weak self] result, _ in
                         guard let self else { return }
                         guard let count = result as? Int, count > 2 else { fail("Worker heartbeats were not observed") }
+                        reloadFromWorkerPrompt()
+                    }
+                } else if scenario == .manualRetryAfterWorkerCloses {
+                    webView.evaluateJavaScript("document.documentElement.dataset.workerFinished === 'true'") { [weak self] result, _ in
+                        guard let self else { return }
+                        guard result as? Bool == true else { fail("Worker did not report its job completion before closing") }
                         reloadFromWorkerPrompt()
                     }
                 } else {
@@ -278,13 +290,19 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
                 slowTask = nil
                 task.didFailWithError(error)
                 verify(after: 0.9)
-            } else if scenario == .lateExitDuringRestartCancellation {
+            } else if scenario.cancelsRestart {
                 webView.evaluateJavaScript("globalThis.tokMacDocumentLoaded === true", in: nil, in: .defaultClient) { [weak self] result in
                     guard let self, slowTask === task else { return }
                     guard case .success(let value) = result, value as? Bool == true, webView.isLoading else {
                         fail("The old document must still be alive before cancellation")
                     }
                     reportAmbiguousExit()
+                    if scenario == .cancelAfterQueuedServerError {
+                        guard let currentNavigation, feed.receivedServerError() else {
+                            fail("Could not schedule the provisional server error")
+                        }
+                        feed.navigationFailed(currentNavigation, error: URLError(.cancelled))
+                    }
                     webView.stopLoading()
                     waitForRecoveredFeed(until: ProcessInfo.processInfo.systemUptime + 8)
                 }
@@ -360,7 +378,9 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         feed.navigationFinished(navigation)
-        if scenario == .followUserNavigation, webView.url?.path == "/foryou" {
+        if scenario == .retryServerError, requests == 1 {
+            guard feed.receivedServerError() else { fail("Active server error was not accepted") }
+        } else if scenario == .followUserNavigation, webView.url?.path == "/foryou" {
             webView.load(URLRequest(url: URL(string: "tokmac-test://fixture/following")!))
         } else if scenario == .latePreviousExitAfterSwitch, webView.url?.path == "/following" {
             verifyLatePreviousExit()
