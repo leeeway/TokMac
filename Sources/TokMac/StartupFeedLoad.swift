@@ -186,27 +186,32 @@ final class StartupFeedLoad {
         return true
     }
 
-    private func checkDocumentProcess(confirm: @escaping () -> Void, retryOnError: Bool = true) {
+    private func checkDocumentProcess(confirm: @escaping () -> Void, retriesRemaining: Int = 2) {
         let check = ProcessCheck(confirm: confirm)
         processCheck = check
         // A live document can answer from its isolated world even after startup reports ready.
         webView.evaluateJavaScript("globalThis.tokMacDocumentLoaded === true", in: nil, in: .defaultClient) { [weak self] result in
             guard let self, processCheck?.id == check.id else { return }
-            processCheck = nil
             switch result {
-            case .success(let value):
-                guard value as? Bool == true else {
-                    check.confirm()
-                    return
-                }
+            case .success(let value) where value as? Bool == true:
+                processCheck = nil
                 if let attempt, attempt.navigationCancelled || (!attempt.documentCommitted && !webView.isLoading) {
                     finish()
                 }
+            case .success(let value) where value as? Bool == false:
+                check.confirm()
             case .failure(let error) where (error as? WKError)?.code == .webContentProcessTerminated:
                 check.confirm()
-            case .failure:
+            default:
                 // A transient evaluation error does not establish that the document has exited.
-                if retryOnError { checkDocumentProcess(confirm: confirm, retryOnError: false) }
+                guard retriesRemaining > 0 else {
+                    processCheck = nil
+                    return
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + probeInterval) { [weak self] in
+                    guard let self, processCheck?.id == check.id else { return }
+                    checkDocumentProcess(confirm: check.confirm, retriesRemaining: retriesRemaining - 1)
+                }
             }
         }
     }
@@ -454,13 +459,14 @@ final class StartupFeedLoad {
                     const id = jobID(data);
                     const previous = jobs.get(id);
                     if (data?.type === 'done' && id !== undefined) {
-                        if (previous) previous.finished = true;
+                        if (previous?.redispatched) jobs.delete(id);
+                        else if (previous) previous.finished = true;
                         return;
                     }
                     if (data?.type !== 'progress' || !Number.isFinite(data.loaded) || data.loaded <= 0) return;
                     // Reused identifiers can restart their byte count after completion.
                     if (previous && (data.loaded === previous.loaded || (!previous.finished && data.loaded < previous.loaded))) return;
-                    jobs.set(id, {loaded: data.loaded, finished: false});
+                    jobs.set(id, {loaded: data.loaded, finished: false, redispatched: previous?.redispatched ?? false});
                     change(0, true);
                 };
                 installProxy(window, 'Worker', {
@@ -483,8 +489,12 @@ final class StartupFeedLoad {
                     const result = Reflect.apply(target, worker, args);
                     const jobs = workers.get(worker);
                     const id = jobID(args[0]);
-                    // An explicit dispatch can start a new read at the same byte count.
-                    if (tracking && id !== undefined && jobs?.get(id)?.finished) jobs.delete(id);
+                    const previous = id === undefined ? undefined : jobs?.get(id);
+                    if (tracking && previous) {
+                        // A new read may be dispatched before the old read reports completion.
+                        if (previous.finished) jobs.delete(id);
+                        else previous.redispatched = true;
+                    }
                     return result;
                 });
                 wrap(Worker.prototype, 'terminate', (target, worker, args) => {

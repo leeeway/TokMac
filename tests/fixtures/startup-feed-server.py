@@ -11,7 +11,8 @@ from urllib.parse import parse_qs, urlsplit
 
 parallel_worker_tests = ("parallelWorkerReads", "workerStartsOwnRead", "workerDuplicateCompletion",
                          "autonomousWorkerDuplicateDone")
-worker_progress_tests = ("workerProgressByJob", "workerReusesJobId", "workerReusesSameByteCount")
+worker_same_count_tests = ("workerReusesSameByteCount", "workerReusesIdBeforeDone")
+worker_progress_tests = ("workerProgressByJob", "workerReusesJobId", *worker_same_count_tests)
 stream_gates = {scenario: (Event(), Event())
                 for scenario in ("resumedBetweenRequests", "resumePipe", "waitForWorkerStream",
                                  *parallel_worker_tests, *worker_progress_tests)}
@@ -59,11 +60,15 @@ class Handler(BaseHTTPRequestHandler):
             """
             worker = """
                 const readInWorker = (test, onDone) => {
+                    const earlyDispatch = test === 'workerReusesIdBeforeDone';
+                    const sameByteCount = earlyDispatch || test === 'workerReusesSameByteCount';
                     const worker = new Worker('/stream-worker.js?test=' + test);
                     worker.onmessage = event => {
-                        if (test === 'workerReusesSameByteCount' && event.data?.phase === 'fast' && event.data.type === 'done') {
-                            document.documentElement.dataset.firstJobFinished = 'true';
-                            worker.postMessage({job: 'fast'});
+                        if (sameByteCount && event.data?.phase === 'fast') {
+                            if (event.data.type === (earlyDispatch ? 'progress' : 'done')) {
+                                worker.postMessage({job: 'fast'});
+                            }
+                            if (event.data.type === 'done') document.documentElement.dataset.firstJobFinished = 'true';
                             return;
                         }
                         if (event.data?.phase === 'fast') return;
@@ -149,6 +154,7 @@ class Handler(BaseHTTPRequestHandler):
                 "workerProgressByJob": worker + "readInWorker('workerProgressByJob', render);",
                 "workerReusesJobId": worker + "readInWorker('workerReusesJobId', render);",
                 "workerReusesSameByteCount": worker + "readInWorker('workerReusesSameByteCount', render);",
+                "workerReusesIdBeforeDone": worker + "readInWorker('workerReusesIdBeforeDone', render);",
                 "stopAfterWorkerEnds": worker + "readInWorker('stopAfterWorkerEnds', () => {});",
                 "manualRetryAfterWorkerCloses": worker + "readInWorker('manualRetryAfterWorkerCloses', () => {});",
                 "silentWorkerExit": "new Worker('/stream-worker.js?test=silentWorkerExit');",
@@ -186,7 +192,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(3 * len(chunk)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            gates = (middle, finish, None) if scenario == "workerReusesSameByteCount" else (None, middle, finish)
+            gates = (middle, finish, None) if scenario in worker_same_count_tests else (None, middle, finish)
             for gate in gates:
                 if gate is not None and not gate.wait(timeout=15):
                     self.close_connection = True
@@ -242,7 +248,7 @@ class Handler(BaseHTTPRequestHandler):
             if test in worker_progress_tests:
                 self.respond(b"""
                     const test = new URLSearchParams(location.search).get('test');
-                    const sameByteCount = test === 'workerReusesSameByteCount';
+                    const sameByteCount = test === 'workerReusesSameByteCount' || test === 'workerReusesIdBeforeDone';
                     const slowJob = test === 'workerProgressByJob' ? 'slow' : 'fast';
                     const fast = (async () => {
                         const response = await fetch(sameByteCount ? '/matching-worker-response' : '/large-worker-response');
