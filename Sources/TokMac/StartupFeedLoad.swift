@@ -186,7 +186,7 @@ final class StartupFeedLoad {
         return true
     }
 
-    private func checkDocumentProcess(confirm: @escaping () -> Void, retriesRemaining: Int = 2) {
+    private func checkDocumentProcess(confirm: @escaping () -> Void, retriesRemaining: Int = 3) {
         let check = ProcessCheck(confirm: confirm)
         processCheck = check
         // A live document can answer from its isolated world even after startup reports ready.
@@ -489,12 +489,12 @@ final class StartupFeedLoad {
                     const result = Reflect.apply(target, worker, args);
                     const jobs = workers.get(worker);
                     const id = jobID(args[0]);
-                    const previous = id === undefined ? undefined : jobs?.get(id);
-                    if (tracking && previous) {
-                        // A new read may be dispatched before the old read reports completion.
-                        if (previous.finished) jobs.delete(id);
-                        else previous.redispatched = true;
-                    }
+                    if (!tracking || id === undefined || !jobs) return result;
+                    const previous = jobs.get(id);
+                    // An older read may still be pending even before it reports its first bytes.
+                    if (previous?.finished) jobs.delete(id);
+                    else if (previous) previous.redispatched = true;
+                    else jobs.set(id, {loaded: 0, finished: false, redispatched: true});
                     return result;
                 });
                 wrap(Worker.prototype, 'terminate', (target, worker, args) => {

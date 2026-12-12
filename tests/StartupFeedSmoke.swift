@@ -19,6 +19,7 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
         case workerReusesJobId, autonomousWorkerDuplicateDone, cancelAfterQueuedServerError, retryServerError
         case workerReusesSameByteCount, lateExitWithProbeError
         case workerReusesIdBeforeDone, lateExitWithTwoProbeErrors, exitConfirmedAfterTwoProbeErrors
+        case workerReusesIdBeforeFirstProgress, lateExitWithThreeProbeErrors, exitConfirmedAfterThreeProbeErrors
 
         var expectedRequests: Int {
             switch self {
@@ -30,7 +31,8 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
                  .stopAfterWorkerEnds, .manualRetryAfterWorkerCloses, .silentWorkerExit,
                  .latePreviousExitAfterFailure, .latePreviousExitAfterSwitch, .workerHeartbeatAfterClose,
                  .currentRetryExitAfterOldError, .retryServerError, .lateExitWithProbeError,
-                 .lateExitWithTwoProbeErrors, .exitConfirmedAfterTwoProbeErrors:
+                 .lateExitWithTwoProbeErrors, .exitConfirmedAfterTwoProbeErrors,
+                 .lateExitWithThreeProbeErrors, .exitConfirmedAfterThreeProbeErrors:
                 return 2
             default:
                 return 1
@@ -43,7 +45,8 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
                  .resumePipe, .waitForWorkerStream, .stopAfterWorkerEnds, .manualRetryAfterWorkerCloses,
                  .silentWorkerExit, .parallelWorkerReads, .workerHeartbeatAfterClose, .workerStartsOwnRead,
                  .workerProgressByJob, .workerDuplicateCompletion, .workerReusesJobId,
-                 .autonomousWorkerDuplicateDone, .workerReusesSameByteCount, .workerReusesIdBeforeDone: return true
+                 .autonomousWorkerDuplicateDone, .workerReusesSameByteCount, .workerReusesIdBeforeDone,
+                 .workerReusesIdBeforeFirstProgress: return true
             default: return false
             }
         }
@@ -58,13 +61,13 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
         }
 
         var timesOutFirstProbe: Bool {
+            if exitProbeErrorCount != nil { return true }
             switch self {
             case .retryAfterSlowBlankProbe, .exitAfterBlankRecheck, .exitDuringBlankRecheck,
                  .latePreviousExit, .latePreviousExitAfterCommit, .exitBeforeOldNavigationError,
                  .latePreviousExitAfterReady, .cancelBeforeProcessExit, .exitFromRecoveredPage,
                  .latePreviousExitAfterSwitch, .latePreviousExitAfterRestart, .lateExitDuringRestartCancellation,
-                 .currentRetryExitAfterOldError, .cancelAfterQueuedServerError, .lateExitWithProbeError,
-                 .lateExitWithTwoProbeErrors, .exitConfirmedAfterTwoProbeErrors: return true
+                 .currentRetryExitAfterOldError, .cancelAfterQueuedServerError: return true
             default: return false
             }
         }
@@ -83,7 +86,9 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
             self == .waitForWorkerStream || self == .workerProgressByJob || self == .workerReusesJobId ||
                 usesGatedEqualByteCount
         }
-        var usesGatedEqualByteCount: Bool { self == .workerReusesSameByteCount || self == .workerReusesIdBeforeDone }
+        var usesGatedEqualByteCount: Bool {
+            self == .workerReusesSameByteCount || self == .workerReusesIdBeforeDone || self == .workerReusesIdBeforeFirstProgress
+        }
         var recoversVideoAfterFailure: Bool { self == .recoverVideoAfterFailure || self == .latePreviousExitAfterFailure }
         var usesManualWorkerReload: Bool {
             self == .silentWorkerExit || self == .workerHeartbeatAfterClose || self == .manualRetryAfterWorkerCloses
@@ -94,18 +99,26 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
         }
         var cancelsRestart: Bool { self == .lateExitDuringRestartCancellation || self == .cancelAfterQueuedServerError }
         var restartsAfterRecovery: Bool { self == .latePreviousExitAfterRestart || cancelsRestart }
-        var checksExitProbeErrors: Bool {
-            self == .lateExitWithProbeError || self == .lateExitWithTwoProbeErrors || self == .exitConfirmedAfterTwoProbeErrors
+        var exitProbeErrorCount: Int? {
+            switch self {
+            case .lateExitWithProbeError: return 1
+            case .lateExitWithTwoProbeErrors, .exitConfirmedAfterTwoProbeErrors: return 2
+            case .lateExitWithThreeProbeErrors, .exitConfirmedAfterThreeProbeErrors: return 3
+            default: return nil
+            }
         }
-        var switchesAfterRecovery: Bool { self == .latePreviousExitAfterSwitch || checksExitProbeErrors }
+        var confirmsExitAfterProbeErrors: Bool {
+            self == .exitConfirmedAfterTwoProbeErrors || self == .exitConfirmedAfterThreeProbeErrors
+        }
+        var switchesAfterRecovery: Bool { self == .latePreviousExitAfterSwitch || exitProbeErrorCount != nil }
 
         var expectsReadyRetry: Bool {
+            if exitProbeErrorCount != nil { return true }
             switch self {
             case .latePreviousExit, .latePreviousExitAfterCommit, .exitBeforeOldNavigationError,
                  .latePreviousExitAfterReady, .exitFromRecoveredPage, .manualRetryAfterWorkerCloses,
                  .silentWorkerExit, .latePreviousExitAfterSwitch, .workerHeartbeatAfterClose,
-                 .latePreviousExitAfterRestart, .lateExitDuringRestartCancellation, .cancelAfterQueuedServerError,
-                 .lateExitWithProbeError, .lateExitWithTwoProbeErrors, .exitConfirmedAfterTwoProbeErrors: return true
+                 .latePreviousExitAfterRestart, .lateExitDuringRestartCancellation, .cancelAfterQueuedServerError: return true
             default: return false
             }
         }
@@ -395,8 +408,8 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
             guard feed.receivedServerError() else { fail("Active server error was not accepted") }
         } else if scenario == .followUserNavigation, webView.url?.path == "/foryou" {
             webView.load(URLRequest(url: URL(string: "tokmac-test://fixture/following")!))
-        } else if scenario.checksExitProbeErrors, webView.url?.path == "/following" {
-            verifyExitProbeRecovery()
+        } else if let errors = scenario.exitProbeErrorCount, webView.url?.path == "/following" {
+            verifyExitProbeRecovery(errors: errors)
         } else if scenario == .latePreviousExitAfterSwitch, webView.url?.path == "/following" {
             verifyLatePreviousExit()
         } else if scenario == .recoverAfterProbeErrors {
@@ -498,9 +511,8 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
         }
     }
 
-    private func verifyExitProbeRecovery() {
-        let errors = scenario == .lateExitWithProbeError ? 1 : 2
-        let documentAlive = scenario != .exitConfirmedAfterTwoProbeErrors
+    private func verifyExitProbeRecovery(errors: Int) {
+        let documentAlive = !scenario.confirmsExitAfterProbeErrors
         webView.evaluateJavaScript("""
             globalThis.exitProbeCalls = 0;
             Object.defineProperty(globalThis, 'tokMacDocumentLoaded', {
@@ -681,7 +693,7 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
             if scenario.expectsReadyRetry, status != nil || feed.isManagingStartup {
                 fail("The startup retry did not reach ready")
             }
-            if scenario == .exitFromRecoveredPage || scenario == .exitConfirmedAfterTwoProbeErrors,
+            if scenario == .exitFromRecoveredPage || scenario.confirmsExitAfterProbeErrors,
                fallbackReloads != 1 || confirmedProcessExits != 1 {
                 fail("The current process exit did not confirm cleanup and request one generic reload")
             }
