@@ -10,12 +10,14 @@ namespace TokMac;
 public partial class WatchLaterWindow : Window
 {
     private readonly WatchLaterStore store;
+    private readonly Action<string> copyText;
     private IReadOnlyList<SavedVideo>? entries;
     internal SavedVideo? SelectedVideo => videos.SelectedItem as SavedVideo;
 
-    internal WatchLaterWindow(WatchLaterStore store)
+    internal WatchLaterWindow(WatchLaterStore store, Action<string>? copyText = null)
     {
         this.store = store;
+        this.copyText = copyText ?? Clipboard.SetText;
         InitializeComponent();
         search.TextChanged += (_, _) => ApplySearch();
         Loaded += (_, _) => search.Focus();
@@ -60,7 +62,23 @@ public partial class WatchLaterWindow : Window
 
     private void OnSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        openButton.IsEnabled = removeButton.IsEnabled = SelectedVideo != null;
+        copyButton.Content = "复制链接";
+        copyButton.IsEnabled = openButton.IsEnabled = removeButton.IsEnabled = SelectedVideo != null;
+    }
+
+    private void Copy_Click(object sender, RoutedEventArgs e)
+    {
+        if (SelectedVideo is not { } video) return;
+        try
+        {
+            copyText(video.Url.AbsoluteUri);
+            copyButton.Content = "已复制链接";
+        }
+        catch (System.Runtime.InteropServices.ExternalException error)
+        {
+            Debug.WriteLine(error);
+            copyButton.Content = "复制失败，重试";
+        }
     }
 
     private void Open_Click(object sender, RoutedEventArgs e)

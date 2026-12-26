@@ -3,6 +3,8 @@ import TokMacCore
 
 final class WatchLaterWindow: NSWindowController, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
     private let store: WatchLaterStore
+    private let pasteboard: NSPasteboard
+    private let copyButton = NSButton()
     private let search = NSSearchField()
     private let table = NSTableView()
     private let status = NSTextField(wrappingLabelWithString: "")
@@ -12,8 +14,9 @@ final class WatchLaterWindow: NSWindowController, NSTableViewDataSource, NSTable
     private var visibleEntries: [SavedVideo] = []
     private(set) var openedVideo: SavedVideo?
 
-    init(store: WatchLaterStore) {
+    init(store: WatchLaterStore, pasteboard: NSPasteboard = .general) {
         self.store = store
+        self.pasteboard = pasteboard
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 414),
                               styleMask: [.titled], backing: .buffered, defer: false)
         super.init(window: window)
@@ -38,7 +41,9 @@ final class WatchLaterWindow: NSWindowController, NSTableViewDataSource, NSTable
         removeButton.title = "移除"
         removeButton.target = self
         removeButton.action = #selector(removeVideo)
-        let buttons = NSStackView(views: [removeButton, close, openButton])
+        copyButton.target = self
+        copyButton.action = #selector(copyLink)
+        let buttons = NSStackView(views: [removeButton, copyButton, close, openButton])
         buttons.spacing = 8
 
         search.placeholderString = "搜索标题、作者或视频 ID"
@@ -124,8 +129,17 @@ final class WatchLaterWindow: NSWindowController, NSTableViewDataSource, NSTable
     }
 
     private func updateButtons() {
+        copyButton.title = "复制链接"
+        copyButton.isEnabled = selectedVideo != nil
         openButton.isEnabled = selectedVideo != nil
         removeButton.isEnabled = selectedVideo != nil
+    }
+
+    @objc private func copyLink() {
+        guard let video = selectedVideo else { return }
+        pasteboard.clearContents()
+        let copied = pasteboard.setString(video.url.absoluteString, forType: .string)
+        copyButton.title = copied ? "已复制链接" : "复制失败，重试"
     }
 
     private func showStatus(_ message: String?) {

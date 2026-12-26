@@ -11,7 +11,8 @@ from urllib.parse import parse_qs, urlsplit
 
 parallel_worker_tests = ("parallelWorkerReads", "workerStartsOwnRead", "workerDuplicateCompletion",
                          "autonomousWorkerDuplicateDone")
-worker_same_count_tests = ("workerReusesSameByteCount", "workerReusesIdBeforeDone", "workerReusesIdBeforeFirstProgress")
+worker_same_count_tests = ("workerReusesSameByteCount", "workerReusesIdBeforeDone", "workerReusesIdBeforeFirstProgress",
+                           "workerQueuesSameIdTwice")
 worker_progress_tests = ("workerProgressByJob", "workerReusesJobId", *worker_same_count_tests)
 stream_gates = {scenario: (Event(), Event())
                 for scenario in ("resumedBetweenRequests", "resumePipe", "waitForWorkerStream",
@@ -61,10 +62,12 @@ class Handler(BaseHTTPRequestHandler):
             worker = """
                 const readInWorker = (test, onDone) => {
                     const earlyDispatch = test === 'workerReusesIdBeforeDone';
-                    const beforeFirstProgress = test === 'workerReusesIdBeforeFirstProgress';
+                    const queuedTwice = test === 'workerQueuesSameIdTwice';
+                    const beforeFirstProgress = test === 'workerReusesIdBeforeFirstProgress' || queuedTwice;
                     const sameByteCount = earlyDispatch || beforeFirstProgress || test === 'workerReusesSameByteCount';
                     const worker = new Worker('/stream-worker.js?test=' + test);
                     if (beforeFirstProgress) worker.postMessage({job: 'fast'});
+                    if (queuedTwice) worker.postMessage({job: 'fast'});
                     worker.onmessage = event => {
                         if (sameByteCount && event.data?.phase === 'fast') {
                             if (!beforeFirstProgress && event.data.type === (earlyDispatch ? 'progress' : 'done')) {
@@ -158,6 +161,7 @@ class Handler(BaseHTTPRequestHandler):
                 "workerReusesSameByteCount": worker + "readInWorker('workerReusesSameByteCount', render);",
                 "workerReusesIdBeforeDone": worker + "readInWorker('workerReusesIdBeforeDone', render);",
                 "workerReusesIdBeforeFirstProgress": worker + "readInWorker('workerReusesIdBeforeFirstProgress', render);",
+                "workerQueuesSameIdTwice": worker + "readInWorker('workerQueuesSameIdTwice', render);",
                 "stopAfterWorkerEnds": worker + "readInWorker('stopAfterWorkerEnds', () => {});",
                 "manualRetryAfterWorkerCloses": worker + "readInWorker('manualRetryAfterWorkerCloses', () => {});",
                 "silentWorkerExit": "new Worker('/stream-worker.js?test=silentWorkerExit');",
@@ -253,14 +257,23 @@ class Handler(BaseHTTPRequestHandler):
                     const test = new URLSearchParams(location.search).get('test');
                     const sameByteCount = test !== 'workerProgressByJob' && test !== 'workerReusesJobId';
                     const slowJob = test === 'workerProgressByJob' ? 'slow' : 'fast';
-                    const fast = (async () => {
+                    const readFast = async () => {
                         const response = await fetch(sameByteCount ? '/matching-worker-response' : '/large-worker-response');
                         const data = await response.arrayBuffer();
                         postMessage({type: 'progress', job: 'fast', phase: 'fast', loaded: data.byteLength});
-                        postMessage({type: 'done', job: 'fast', phase: 'fast'});
-                    })();
+                        const done = {type: 'done', job: 'fast', phase: 'fast'};
+                        postMessage(done);
+                        if (test === 'workerQueuesSameIdTwice') postMessage(done);
+                    };
+                    const fast = readFast();
+                    let queue = fast;
+                    let dispatches = 0;
                     addEventListener('message', async () => {
-                        await fast;
+                        if (test === 'workerQueuesSameIdTwice' && ++dispatches === 1) {
+                            queue = queue.then(readFast);
+                            return;
+                        }
+                        await queue;
                         const response = await fetch('/gated-stream?test=' + test);
                         const reader = response.body.getReader();
                         let loaded = 0;

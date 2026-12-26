@@ -60,26 +60,35 @@ internal static class Program
         var video = SavedVideo.Parse("https://www.tiktok.com/@current/video/123", "Sunset over Shanghai", thumbnail)!;
         store.Add(legacy);
         store.Add(video);
-        var dialog = new WatchLaterWindow(store);
+        string copied = string.Empty;
+        var dialog = new WatchLaterWindow(store, text => copied = text);
         try
         {
             var remove = (Button)dialog.FindName("removeButton");
+            var copy = (Button)dialog.FindName("copyButton");
             var open = (Button)dialog.FindName("openButton");
             if (!remove.IsEnabled || !open.IsEnabled || dialog.SelectedVideo?.Url != video.Url)
                 throw new Exception("A saved video must be selected and available to open or remove");
             var search = (TextBox)dialog.FindName("search");
             search.Text = "missing";
-            if (open.IsEnabled || remove.IsEnabled || dialog.SelectedVideo != null)
+            if (open.IsEnabled || remove.IsEnabled || copy.IsEnabled || dialog.SelectedVideo != null)
                 throw new Exception("An empty search must disable item actions");
             search.Text = "SHANGHAI current";
             if (dialog.SelectedVideo?.Id != video.Id)
                 throw new Exception("Search must filter titles and authors");
+            copy.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            if (!copy.IsEnabled || copied != video.Url.AbsoluteUri || search.Text != "SHANGHAI current" || dialog.DialogResult != null)
+                throw new Exception("Copy must use the filtered selection and leave the dialog open");
             remove.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             if (remove.IsEnabled || open.IsEnabled || dialog.SelectedVideo != null || store.Videos().Count != 1)
                 throw new Exception("Removing a filtered video must preserve hidden matches");
             search.Text = "456";
             if (dialog.SelectedVideo?.Id != legacy.Id)
                 throw new Exception("Old bookmarks must remain available by video ID");
+            if (!copy.IsEnabled || !Equals(copy.Content, "复制链接"))
+                throw new Exception("Changing selection must reset the copy action");
+            copy.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            if (copied != legacy.Url.AbsoluteUri) throw new Exception("Copy must support legacy bookmarks");
         }
         finally
         {

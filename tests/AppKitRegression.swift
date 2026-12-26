@@ -122,8 +122,12 @@ final class PlaybackReceiver: NSObject, PlaybackActions {
         precondition(WatchLaterThumbnails.allowedURL("https://tiktokcdn.com.invalid/cover.jpg") == nil)
         try store.add(SavedVideo("https://www.tiktok.com/@legacy/video/456")!)
         try store.add(SavedVideo("https://www.tiktok.com/@current/video/123", caption: "Sunset over Shanghai", thumbnail: thumbnail)!)
-        let library = WatchLaterWindow(store: store)
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let library = WatchLaterWindow(store: store, pasteboard: pasteboard)
         let views = library.window!.contentView!.subviews
+        let copy = views.compactMap { $0 as? NSStackView }.flatMap { $0.arrangedSubviews }
+            .compactMap { $0 as? NSButton }.first { $0.title == "复制链接" }!
         let search = views.compactMap { $0 as? NSSearchField }.first!
         let table = views.compactMap { ($0 as? NSScrollView)?.documentView as? NSTableView }.first!
         precondition(table.numberOfRows == 2)
@@ -131,6 +135,13 @@ final class PlaybackReceiver: NSObject, PlaybackActions {
             search.stringValue = query
             library.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: search))
             precondition(table.numberOfRows == count, "Watch-later search must filter titles, authors and video IDs")
+            precondition(copy.isEnabled == (count > 0) && copy.title == "复制链接")
+            if count == 1 {
+                copy.performClick(nil)
+                let path = query == "456" ? "@legacy/video/456" : "@current/video/123"
+                precondition(pasteboard.string(forType: .string) == "https://www.tiktok.com/\(path)")
+                precondition(library.openedVideo == nil && search.stringValue == query && copy.title == "已复制链接")
+            }
         }
         library.window?.close()
     }

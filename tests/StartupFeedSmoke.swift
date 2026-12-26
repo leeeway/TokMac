@@ -1,6 +1,21 @@
 import AppKit
 import WebKit
 
+private final class StartupProbeWebView: WKWebView {
+    var exitChecksToDelay = 0
+    var firstDelayedExitCheck: (@MainActor @Sendable (Any?, (any Error)?) -> Void)?
+
+    override func __evaluateJavaScript(_ script: String, inFrame frame: WKFrameInfo?, in world: WKContentWorld,
+                                       completionHandler: (@MainActor @Sendable (Any?, (any Error)?) -> Void)? = nil) {
+        if exitChecksToDelay > 0, script == "globalThis.tokMacDocumentLoaded === true" {
+            exitChecksToDelay -= 1
+            if firstDelayedExitCheck == nil { firstDelayedExitCheck = completionHandler }
+            return
+        }
+        super.__evaluateJavaScript(script, inFrame: frame, in: world, completionHandler: completionHandler)
+    }
+}
+
 // Exercise the production loader with local WebKit navigations and an ephemeral data store.
 @MainActor
 private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchemeHandler {
@@ -20,6 +35,7 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
         case workerReusesSameByteCount, lateExitWithProbeError
         case workerReusesIdBeforeDone, lateExitWithTwoProbeErrors, exitConfirmedAfterTwoProbeErrors
         case workerReusesIdBeforeFirstProgress, lateExitWithThreeProbeErrors, exitConfirmedAfterThreeProbeErrors
+        case workerQueuesSameIdTwice, lateExitWithProbeTimeouts, exitConfirmedAfterProbeTimeouts
 
         var expectedRequests: Int {
             switch self {
@@ -32,7 +48,8 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
                  .latePreviousExitAfterFailure, .latePreviousExitAfterSwitch, .workerHeartbeatAfterClose,
                  .currentRetryExitAfterOldError, .retryServerError, .lateExitWithProbeError,
                  .lateExitWithTwoProbeErrors, .exitConfirmedAfterTwoProbeErrors,
-                 .lateExitWithThreeProbeErrors, .exitConfirmedAfterThreeProbeErrors:
+                 .lateExitWithThreeProbeErrors, .exitConfirmedAfterThreeProbeErrors,
+                 .lateExitWithProbeTimeouts, .exitConfirmedAfterProbeTimeouts:
                 return 2
             default:
                 return 1
@@ -46,7 +63,7 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
                  .silentWorkerExit, .parallelWorkerReads, .workerHeartbeatAfterClose, .workerStartsOwnRead,
                  .workerProgressByJob, .workerDuplicateCompletion, .workerReusesJobId,
                  .autonomousWorkerDuplicateDone, .workerReusesSameByteCount, .workerReusesIdBeforeDone,
-                 .workerReusesIdBeforeFirstProgress: return true
+                 .workerReusesIdBeforeFirstProgress, .workerQueuesSameIdTwice: return true
             default: return false
             }
         }
@@ -61,7 +78,7 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
         }
 
         var timesOutFirstProbe: Bool {
-            if exitProbeErrorCount != nil { return true }
+            if exitProbeErrorCount != nil || checksExitAfterProbeTimeouts { return true }
             switch self {
             case .retryAfterSlowBlankProbe, .exitAfterBlankRecheck, .exitDuringBlankRecheck,
                  .latePreviousExit, .latePreviousExitAfterCommit, .exitBeforeOldNavigationError,
@@ -87,7 +104,8 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
                 usesGatedEqualByteCount
         }
         var usesGatedEqualByteCount: Bool {
-            self == .workerReusesSameByteCount || self == .workerReusesIdBeforeDone || self == .workerReusesIdBeforeFirstProgress
+            self == .workerReusesSameByteCount || self == .workerReusesIdBeforeDone ||
+                self == .workerReusesIdBeforeFirstProgress || self == .workerQueuesSameIdTwice
         }
         var recoversVideoAfterFailure: Bool { self == .recoverVideoAfterFailure || self == .latePreviousExitAfterFailure }
         var usesManualWorkerReload: Bool {
@@ -110,10 +128,15 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
         var confirmsExitAfterProbeErrors: Bool {
             self == .exitConfirmedAfterTwoProbeErrors || self == .exitConfirmedAfterThreeProbeErrors
         }
-        var switchesAfterRecovery: Bool { self == .latePreviousExitAfterSwitch || exitProbeErrorCount != nil }
+        var checksExitAfterProbeTimeouts: Bool {
+            self == .lateExitWithProbeTimeouts || self == .exitConfirmedAfterProbeTimeouts
+        }
+        var switchesAfterRecovery: Bool {
+            self == .latePreviousExitAfterSwitch || exitProbeErrorCount != nil || checksExitAfterProbeTimeouts
+        }
 
         var expectsReadyRetry: Bool {
-            if exitProbeErrorCount != nil { return true }
+            if exitProbeErrorCount != nil || checksExitAfterProbeTimeouts { return true }
             switch self {
             case .latePreviousExit, .latePreviousExitAfterCommit, .exitBeforeOldNavigationError,
                  .latePreviousExitAfterReady, .exitFromRecoveredPage, .manualRetryAfterWorkerCloses,
@@ -146,11 +169,11 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
     private var releasedParallelStream = false
     private var status: StartupFeedLoad.Status?
 
-    private lazy var webView: WKWebView = {
+    private lazy var webView: StartupProbeWebView = {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         configuration.setURLSchemeHandler(self, forURLScheme: "tokmac-test")
-        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 640, height: 480), configuration: configuration)
+        let webView = StartupProbeWebView(frame: NSRect(x: 0, y: 0, width: 640, height: 480), configuration: configuration)
         webView.navigationDelegate = self
         return webView
     }()
@@ -410,6 +433,8 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
             webView.load(URLRequest(url: URL(string: "tokmac-test://fixture/following")!))
         } else if let errors = scenario.exitProbeErrorCount, webView.url?.path == "/following" {
             verifyExitProbeRecovery(errors: errors)
+        } else if scenario.checksExitAfterProbeTimeouts, webView.url?.path == "/following" {
+            verifyExitProbeTimeoutRecovery()
         } else if scenario == .latePreviousExitAfterSwitch, webView.url?.path == "/following" {
             verifyLatePreviousExit()
         } else if scenario == .recoverAfterProbeErrors {
@@ -550,6 +575,31 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
                 }
             }
         }
+    }
+
+    private func verifyExitProbeTimeoutRecovery() {
+        let documentAlive = scenario == .lateExitWithProbeTimeouts
+        webView.evaluateJavaScript("""
+            globalThis.exitProbeCalls = 0;
+            Object.defineProperty(globalThis, 'tokMacDocumentLoaded', {
+                get() { ++globalThis.exitProbeCalls; return \(documentAlive); }
+            });
+            true;
+            """, in: nil, in: .defaultClient) { [weak self] result in
+                guard let self else { return }
+                guard case .success = result else { fail("Could not arrange a delayed exit probe") }
+                webView.exitChecksToDelay = 3
+                if documentAlive {
+                    reportAmbiguousExit()
+                } else {
+                    let confirmed = { self.confirmedProcessExits += 1 }
+                    let reload = { self.fallbackReloads += 1 }
+                    guard feed.processTerminated(onConfirmedExit: confirmed, reloadIfNeeded: reload) else {
+                        fail("The exit was not checked")
+                    }
+                }
+                waitForExitProbeRecovery(expectedChecks: 1, until: ProcessInfo.processInfo.systemUptime + 5)
+            }
     }
 
     private func checkGatedStream(until deadline: TimeInterval) {
@@ -693,7 +743,15 @@ private final class StartupFeedProbe: NSObject, WKNavigationDelegate, WKURLSchem
             if scenario.expectsReadyRetry, status != nil || feed.isManagingStartup {
                 fail("The startup retry did not reach ready")
             }
-            if scenario == .exitFromRecoveredPage || scenario.confirmsExitAfterProbeErrors,
+            if scenario.checksExitAfterProbeTimeouts {
+                guard webView.exitChecksToDelay == 0, let complete = webView.firstDelayedExitCheck else {
+                    fail("The expected exit probe timeouts were not exercised")
+                }
+                webView.firstDelayedExitCheck = nil
+                complete(false, nil)
+            }
+            if scenario == .exitFromRecoveredPage || scenario.confirmsExitAfterProbeErrors ||
+                scenario == .exitConfirmedAfterProbeTimeouts,
                fallbackReloads != 1 || confirmedProcessExits != 1 {
                 fail("The current process exit did not confirm cleanup and request one generic reload")
             }

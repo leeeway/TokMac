@@ -189,8 +189,13 @@ final class StartupFeedLoad {
     private func checkDocumentProcess(confirm: @escaping () -> Void, retriesRemaining: Int = 3) {
         let check = ProcessCheck(confirm: confirm)
         processCheck = check
+        let timeout = DispatchWorkItem { [weak self] in
+            self?.retryDocumentProcess(check, retriesRemaining: retriesRemaining)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + probeTimeout, execute: timeout)
         // A live document can answer from its isolated world even after startup reports ready.
         webView.evaluateJavaScript("globalThis.tokMacDocumentLoaded === true", in: nil, in: .defaultClient) { [weak self] result in
+            timeout.cancel()
             guard let self, processCheck?.id == check.id else { return }
             switch result {
             case .success(let value) where value as? Bool == true:
@@ -204,16 +209,20 @@ final class StartupFeedLoad {
                 check.confirm()
             default:
                 // A transient evaluation error does not establish that the document has exited.
-                guard retriesRemaining > 0 else {
-                    processCheck = nil
-                    return
-                }
                 DispatchQueue.main.asyncAfter(deadline: .now() + probeInterval) { [weak self] in
-                    guard let self, processCheck?.id == check.id else { return }
-                    checkDocumentProcess(confirm: check.confirm, retriesRemaining: retriesRemaining - 1)
+                    self?.retryDocumentProcess(check, retriesRemaining: retriesRemaining)
                 }
             }
         }
+    }
+
+    private func retryDocumentProcess(_ check: ProcessCheck, retriesRemaining: Int) {
+        guard processCheck?.id == check.id else { return }
+        guard retriesRemaining > 0 else {
+            processCheck = nil
+            return
+        }
+        checkDocumentProcess(confirm: check.confirm, retriesRemaining: retriesRemaining - 1)
     }
 
     private func confirmDocumentExit(onConfirmedExit: () -> Void, reloadIfNeeded: () -> Void) {
@@ -459,14 +468,21 @@ final class StartupFeedLoad {
                     const id = jobID(data);
                     const previous = jobs.get(id);
                     if (data?.type === 'done' && id !== undefined) {
-                        if (previous?.redispatched) jobs.delete(id);
-                        else if (previous) previous.finished = true;
+                        if (!previous || previous.loaded === 0 || previous.finished) return;
+                        if (previous.queuedReads > 0) {
+                            // Start the next read's count at zero. A repeated done before its
+                            // first bytes must not consume another queued read.
+                            previous.queuedReads--;
+                            previous.loaded = 0;
+                        } else {
+                            previous.finished = true;
+                        }
                         return;
                     }
                     if (data?.type !== 'progress' || !Number.isFinite(data.loaded) || data.loaded <= 0) return;
                     // Reused identifiers can restart their byte count after completion.
                     if (previous && (data.loaded === previous.loaded || (!previous.finished && data.loaded < previous.loaded))) return;
-                    jobs.set(id, {loaded: data.loaded, finished: false, redispatched: previous?.redispatched ?? false});
+                    jobs.set(id, {loaded: data.loaded, finished: false, queuedReads: previous?.queuedReads ?? 0});
                     change(0, true);
                 };
                 installProxy(window, 'Worker', {
@@ -492,9 +508,9 @@ final class StartupFeedLoad {
                     if (!tracking || id === undefined || !jobs) return result;
                     const previous = jobs.get(id);
                     // An older read may still be pending even before it reports its first bytes.
-                    if (previous?.finished) jobs.delete(id);
-                    else if (previous) previous.redispatched = true;
-                    else jobs.set(id, {loaded: 0, finished: false, redispatched: true});
+                    if (previous?.finished) jobs.set(id, {loaded: 0, finished: false, queuedReads: 0});
+                    else if (previous) previous.queuedReads++;
+                    else jobs.set(id, {loaded: 0, finished: false, queuedReads: 1});
                     return result;
                 });
                 wrap(Worker.prototype, 'terminate', (target, worker, args) => {
