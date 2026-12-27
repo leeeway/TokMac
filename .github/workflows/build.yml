@@ -41,7 +41,8 @@ jobs:
   build-macos:
     name: Test & Build macOS DMG
     needs: version
-    runs-on: macos-latest
+    # The build script cross-compiles both slices for the universal DMG.
+    runs-on: macos-15-intel
     env:
       APP_VERSION: ${{ needs.version.outputs.version }}
       TOKMAC_SIGNING_MODE: development
