@@ -16,15 +16,25 @@ swiftc -module-cache-path "$MODULE_CACHE" \
     Sources/TokMacCore/*.swift tests/DownloadFileTests.swift -o "$TEST_DIR/download-tests"
 "$TEST_DIR/download-tests"
 if [[ "${1:-}" == "--webkit" ]]; then
+    echo "Compiling WebKit startup checks."
     swiftc -module-cache-path "$MODULE_CACHE" \
         Sources/TokMac/StartupFeedLoad.swift tests/StartupFeedSmoke.swift -o "$TEST_DIR/startup-test"
+    echo "Starting the loopback fixture."
     python3 tests/fixtures/startup-feed-server.py "$TEST_DIR/startup-port" &
     STARTUP_SERVER_PID=$!
-    for _ in {1..50}; do
+    for _ in {1..200}; do
         if [[ -s "$TEST_DIR/startup-port" ]]; then break; fi
+        if ! kill -0 "$STARTUP_SERVER_PID" 2>/dev/null; then
+            echo "The loopback fixture exited before reporting its port." >&2
+            exit 1
+        fi
         sleep 0.1
     done
-    test -s "$TEST_DIR/startup-port"
+    if [[ ! -s "$TEST_DIR/startup-port" ]]; then
+        echo "The loopback fixture did not report its port within 20 seconds." >&2
+        exit 1
+    fi
+    echo "Running WebKit startup checks."
     "$TEST_DIR/startup-test" "$(cat "$TEST_DIR/startup-port")"
     swiftc -module-cache-path "$MODULE_CACHE" \
         Sources/TokMacCore/DownloadFile.swift Sources/TokMacCore/VideoContainer.swift tests/NativeBlobSmoke.swift -o "$TEST_DIR/blob-test"
