@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import count
 import json
 from pathlib import Path
+from socketserver import TCPServer
 import sys
 from threading import Event
 from time import sleep
@@ -22,6 +23,14 @@ worker_retry_loads = {
 }
 feed_photo = """<article><img width="320" height="180"
     src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1' height='1'/%3E"></article>"""
+
+
+class LoopbackHTTPServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer normally resolves a hostname here. The numeric loopback
+        # address is sufficient, and a CI runner's DNS must not delay startup.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -324,6 +333,6 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
 
-with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+with LoopbackHTTPServer(("127.0.0.1", 0), Handler) as server:
     Path(sys.argv[1]).write_text(str(server.server_port))
     server.serve_forever()
